@@ -11,7 +11,7 @@ use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 /// The most distinct inputs one connection may hold down at once. A viewer can send a key-down for any character and never let go; past this
-/// the one held longest is let go of.
+/// a new press is refused.
 pub const MAX_PER_CONN: usize = 64;
 
 /// Inputs held down, each with the connections that pressed it and when.
@@ -26,19 +26,18 @@ impl<K> Default for Held<K> {
 }
 
 impl<K: Hash + Eq + Copy> Held<K> {
-    /// `conn` pressed `key`. Pressed again (a repeat), it keeps its first time, so the timeout still counts from the press. If that makes more
-    /// than [`MAX_PER_CONN`] for the connection, the one it has held longest is dropped from the record and returned, for the caller to let go of.
+    /// `conn` pressed `key`. Pressed again (a repeat), it keeps its first time, so the timeout still counts from the press. False when the
+    /// connection already holds [`MAX_PER_CONN`] other inputs: the press is refused and not recorded, and the caller must not make it, so that
+    /// nothing is ever down that is not recorded.
     #[must_use]
-    pub fn press(&mut self, conn: i32, key: K, now: Instant) -> Option<K> {
-        self.down.entry(key).or_default().entry(conn).or_insert(now);
-        let mine: Vec<(K, Instant)> = self.down.iter().filter_map(|(k, o)| o.get(&conn).map(|t| (*k, *t))).collect();
-        if mine.len() <= MAX_PER_CONN {
-            return None;
+    pub fn press(&mut self, conn: i32, key: K, now: Instant) -> bool {
+        let mine = self.down.values().filter(|o| o.contains_key(&conn)).count();
+        let new = !self.down.get(&key).is_some_and(|o| o.contains_key(&conn));
+        if new && mine >= MAX_PER_CONN {
+            return false;
         }
-        let (oldest, _) = mine.into_iter().filter(|(k, _)| *k != key).min_by_key(|(_, t)| *t)?;
-        let sole = self.down.get(&oldest).is_some_and(|o| o.len() == 1);
-        self.forget(conn, &oldest);
-        sole.then_some(oldest)
+        self.down.entry(key).or_default().entry(conn).or_insert(now);
+        true
     }
 
     /// `conn` let go of `key`: it holds it no more. The record of the key goes when nobody holds it.

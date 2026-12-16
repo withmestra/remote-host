@@ -502,8 +502,6 @@ lazy_static::lazy_static! {
     // What sessions hold down (`mestra_host::held`): keys, and mouse buttons by their protocol number. Each is let go of at once
     // when its session ends (`release_conn_input`); a key left to the timeout waited six minutes, and a button was never let go.
     static ref KEYS_DOWN: Arc<Mutex<mestra_host::held::Held<KeysDown>>> = Default::default();
-    // Keys a connection held more of than it may; let go of by the next `release_conn_input` or timeout.
-    static ref EVICTED: Mutex<Vec<KeysDown>> = Default::default();
     static ref BUTTONS_DOWN: Arc<Mutex<mestra_host::held::Held<i32>>> = Default::default();
     static ref LATEST_PEER_INPUT_CURSOR: Arc<Mutex<Input>> = Default::default();
     static ref LATEST_SYS_CURSOR_POS: Arc<Mutex<(Option<Instant>, (i32, i32))>> = Arc::new(Mutex::new((None, (INVALID_CURSOR_POS, INVALID_CURSOR_POS))));
@@ -992,6 +990,18 @@ fn record_key_to_key(record_key: u64) -> Option<Key> {
     }
 }
 
+/// The eight modifier keys.
+const ALL_MODIFIERS: [Key; 8] = [
+    Key::Shift,
+    Key::Control,
+    Key::Alt,
+    Key::Meta,
+    Key::RightShift,
+    Key::RightControl,
+    Key::RightAlt,
+    Key::RWin,
+];
+
 pub fn release_device_modifiers() {
     let mut en = ENIGO.lock().unwrap();
     for modifier in [
@@ -1125,15 +1135,6 @@ pub fn release_conn_input(conn: i32) {
             log::warn!("A mouse button of the session that ended is still down");
         }
     }
-    release_evicted();
-}
-
-/// Keys a connection held more of than it may, to be let go of ([`record_pressed_key`] can't, as it is called with the keyboard locked).
-fn release_evicted() {
-    let evicted = std::mem::take(&mut *EVICTED.lock().unwrap());
-    for record_key in evicted {
-        release_record_key(record_key);
-    }
 }
 
 /// At the start of `--server`: whatever a `--server` that crashed left pressed is let go of. Modifiers, and mouse buttons that are down.
@@ -1141,6 +1142,13 @@ pub fn release_left_over_input() {
     #[cfg(windows)]
     crate::platform::windows::try_change_desktop();
     release_device_modifiers();
+    // Also without asking: a fresh process may not see a key that a dead one pressed, and an unpaired key-up does no harm.
+    {
+        let mut en = ENIGO.lock().unwrap();
+        for modifier in ALL_MODIFIERS {
+            en.key_up(modifier);
+        }
+    }
     for button in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_WHEEL, MOUSE_BUTTON_BACK, MOUSE_BUTTON_FORWARD] {
         if mouse_button(button).is_some_and(button_is_down) {
             log::info!("A mouse button was down at the start: let go");
@@ -1162,7 +1170,6 @@ fn fix_key_down_timeout(force: bool) {
         }
         return;
     }
-    release_evicted();
     let (now, after) = (Instant::now(), std::time::Duration::from_millis(360_000));
     let stuck = KEYS_DOWN.lock().unwrap().older_than(now, after);
     for record_key in stuck {
@@ -1728,7 +1735,9 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
     let rawkey = RawKey::MacVirtualKeycode(code);
 
     // map mode(1): Send keycode according to the peer platform.
-    record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
+    if !record_pressed_key(KeysDown::RdevKey(rawkey), keydown) {
+        return;
+    }
 
     let event_type = if keydown {
         EventType::KeyPress(RdevKey::RawKey(rawkey))
@@ -1741,7 +1750,9 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
 #[cfg(target_os = "windows")]
 fn sim_rdev_rawkey_virtual(code: u32, keydown: bool) {
     let rawkey = RawKey::WinVirtualKeycode(code);
-    record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
+    if !record_pressed_key(KeysDown::RdevKey(rawkey), keydown) {
+        return;
+    }
     let event_type = if keydown {
         EventType::KeyPress(RdevKey::RawKey(rawkey))
     } else {
@@ -2218,18 +2229,16 @@ fn release_keys(en: &mut Enigo, to_release: &Vec<Key>) {
     }
 }
 
-fn record_pressed_key(record_key: KeysDown, down: bool) {
+/// Records a press or a release. False for a press that is refused, because its connection already holds as many inputs as it may
+/// (`mestra_host::held::MAX_PER_CONN`): the caller must not inject it, so that nothing is ever down that is not recorded.
+fn record_pressed_key(record_key: KeysDown, down: bool) -> bool {
     let mut key_down = KEYS_DOWN.lock().unwrap();
     let conn = INPUT_CONN.with(|c| c.get());
     if down {
-        if let Some(over) = key_down.press(conn, record_key, Instant::now()) {
-            let mut evicted = EVICTED.lock().unwrap();
-            if evicted.len() < 1024 {
-                evicted.push(over);
-            }
-        }
+        key_down.press(conn, record_key, Instant::now())
     } else {
         key_down.release(conn, &record_key);
+        true
     }
 }
 
@@ -2323,8 +2332,9 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
                 return;
             }
             let record_key = ck.value() as u64;
-            record_pressed_key(KeysDown::EnigoKey(record_key), down);
-            process_control_key(&mut en, &ck, down)
+            if record_pressed_key(KeysDown::EnigoKey(record_key), down) {
+                process_control_key(&mut en, &ck, down)
+            }
         }
         Some(key_event::Union::Chr(chr)) => {
             // For character input in Legacy mode, we need to release Shift first.
@@ -2335,8 +2345,9 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
             release_shift_for_char_input(&mut en);
 
             let record_key = chr as u64 + KEY_CHAR_START;
-            record_pressed_key(KeysDown::EnigoKey(record_key), down);
-            process_chr(&mut en, chr, down, has_hotkey_modifiers(evt))
+            if record_pressed_key(KeysDown::EnigoKey(record_key), down) {
+                process_chr(&mut en, chr, down, has_hotkey_modifiers(evt))
+            }
         }
         Some(key_event::Union::Unicode(chr)) => {
             // Same as Chr: release Shift for Unicode input

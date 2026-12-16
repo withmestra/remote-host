@@ -790,7 +790,7 @@ fn a_session_that_ends_lets_go_of_every_key_and_button_it_holds_and_only_those()
     let (mut keys, mut buttons) = (Held::<u64>::default(), Held::<u8>::default());
     // Session 1 holds Ctrl and A and the left button; session 2 holds Shift and the right button.
     for k in [17, 65] {
-        assert_eq!(keys.press(1, k, t), None);
+        assert!(keys.press(1, k, t));
     }
     let _ = keys.press(2, 16, t);
     let _ = buttons.press(1, 1, t);
@@ -852,27 +852,24 @@ fn an_input_that_could_not_be_let_go_of_stays_recorded() {
     assert!(b.is_empty());
 }
 
-/// A viewer can send key-downs for any number of characters and let go of none.
+/// A viewer can send key-downs for any number of characters and let go of none: past the limit a press is refused, and nothing is dropped.
 #[test]
-fn a_connection_holds_only_so_many_inputs_and_the_oldest_is_let_go_of() {
+fn a_connection_holds_only_so_many_inputs_and_a_press_past_that_is_refused() {
     use crate::held::{Held, MAX_PER_CONN};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let t = Instant::now();
     let mut keys = Held::<u64>::default();
     for i in 0..MAX_PER_CONN as u64 {
-        assert_eq!(keys.press(1, i, t + Duration::from_millis(i)), None);
+        assert!(keys.press(1, i, t));
     }
-    assert_eq!(keys.press(1, 1000, t + Duration::from_secs(1)), Some(0), "the one held longest");
-    assert_eq!(keys.press(1, 5, t + Duration::from_secs(2)), None, "a repeat is not a new one");
-    assert_eq!(keys.end_conn(1).len(), MAX_PER_CONN, "and the record stayed at its limit");
-    // One that another session holds is only given up by this one.
-    let mut shared = Held::<u64>::default();
-    let _ = shared.press(2, 7, t);
-    let _ = shared.press(1, 7, t);
-    for i in 100..100 + MAX_PER_CONN as u64 {
-        assert_ne!(shared.press(1, i, t + Duration::from_secs(1)), Some(7));
-    }
-    assert_eq!(shared.end_conn(2), [7], "session 1 gave it up, so session 2 is the last that holds it");
+    assert!(!keys.press(1, 1000, t), "refused: not to be injected");
+    assert!(keys.press(1, 5, t), "a repeat is not a new one");
+    assert!(keys.press(2, 1000, t), "another connection has its own limit");
+    let mut held = keys.end_conn(1);
+    held.sort();
+    assert_eq!(held, (0..MAX_PER_CONN as u64).collect::<Vec<_>>(), "everything accepted is still recorded, the refused is not");
+    keys.release(1, &3); // a release is never refused, and makes room
+    assert!(keys.press(1, 1000, t));
 }
 
 #[test]
