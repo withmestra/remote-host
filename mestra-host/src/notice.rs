@@ -295,6 +295,18 @@ pub trait BannerLauncher: Send + Sync {
     fn pressed(&self, banner: &Self::Banner) -> bool;
     /// Tells the banner its session has ended ([`OVER`]). Must not block.
     fn over(&self, banner: &Self::Banner);
+    /// For the log: a banner has been hidden. Said once it is seen again or its session has ended, and at most once a second for a session that goes on.
+    fn missed(&self, _: Missed) {}
+}
+
+/// How a banner was hidden since this was last said.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Missed {
+    pub times: u32,
+    /// The most looks in a row that did not see it.
+    pub in_a_row: u32,
+    /// It was hidden when its session ended.
+    pub to_the_end: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -333,6 +345,8 @@ pub struct Window {
     /// How many of the points looked at on the screen have the banner's colour, and of how many. A window above can draw nothing,
     /// as the Start menu's does, and a banner can be there and be blank.
     pub painted: (usize, usize),
+    /// It was somewhere else, or of another size, once those points had been read: they need not be its own.
+    pub moved: bool,
 }
 
 /// The share of its points that must show the banner when a window lies over it: the rest is its text and its button.
@@ -388,6 +402,16 @@ impl Seen {
         }
     }
 
+    /// What `see` sees of a banner. One that folds, opens or is sent to the other edge during the look is looked at once more: for a moment it has
+    /// its new size and is not drawn yet. The second look counts whatever it finds, so one that is blank or goes on moving is hidden.
+    pub fn settled(mut see: impl FnMut() -> Seen) -> Seen {
+        let seen = see();
+        if seen.judge() == Look::Hidden && seen.window.as_ref().is_some_and(|w| w.moved) {
+            return see();
+        }
+        seen
+    }
+
     /// For a banner at the top edge: no window above it lies where it would be at the foot. The band is as wide there; the tag is in the
     /// opposite corner.
     pub fn foot_clear(&self) -> bool {
@@ -430,6 +454,10 @@ struct Up<B> {
     restarting: bool,
     /// Its session has been told to end.
     ending: bool,
+    /// Looks in a row that have not seen it, what has not been said of them ([`BannerLauncher::missed`]), and when that was last said.
+    hidden: u32,
+    missed: Missed,
+    said: Option<Instant>,
 }
 
 impl<B> Up<B> {
@@ -449,7 +477,26 @@ impl<B> Up<B> {
             moved: false,
             restarting: false,
             ending: false,
+            hidden: 0,
+            missed: Missed::default(),
+            said: None,
         }
+    }
+
+    /// What there is to say now of the looks that didn't see it, `look` being the latest.
+    fn missed(&mut self, look: Look, now: Instant) -> Option<Missed> {
+        if look == Look::Hidden {
+            self.hidden += 1;
+            self.missed.times += u32::from(self.hidden == 1);
+            self.missed.in_a_row = self.missed.in_a_row.max(self.hidden);
+            return None;
+        }
+        self.hidden = 0;
+        if self.missed.times == 0 || self.said.is_some_and(|s| now.saturating_duration_since(s) < Duration::from_secs(1)) {
+            return None;
+        }
+        self.said = Some(now);
+        Some(std::mem::take(&mut self.missed))
     }
 
     /// Takes in what is seen of it now, and says for how long it has been so.
@@ -525,6 +572,16 @@ impl<L: BannerLauncher> BannerSink<L> {
     }
 }
 
+impl<L: BannerLauncher> BannerSink<L> {
+    /// What has not been said yet of a banner whose session has ended.
+    fn last_words(&self, u: Up<L::Banner>) -> Up<L::Banner> {
+        if u.missed.times > 0 || u.hidden > 0 {
+            self.launcher.missed(Missed { to_the_end: u.hidden > 0, ..u.missed });
+        }
+        u
+    }
+}
+
 // A banner is launched and taken down outside the lock: another session's end must not wait for it.
 impl<L: BannerLauncher> NoticeSink for BannerSink<L> {
     fn session_started(&self, session_id: [u8; 16], mut notice: Notice) -> bool {
@@ -590,6 +647,9 @@ impl<L: BannerLauncher> NoticeSink for BannerSink<L> {
             }
             let look = self.launcher.look(&u.banner);
             let same = u.saw(look, now);
+            if let Some(m) = u.missed(look, now) {
+                self.launcher.missed(m);
+            }
             let moves = u.moves(look, same, now, |b| self.launcher.foot_clear(b));
             if let Some(top) = moves {
                 self.launcher.place(&u.banner, top);
@@ -650,7 +710,7 @@ impl<L: BannerLauncher> NoticeSink for BannerSink<L> {
                     u.conns -= 1;
                     None
                 }
-                _ => match s.up.remove(&session_id) {
+                _ => match s.up.remove(&session_id).map(|u| self.last_words(u)) {
                     Some(u) if s.up.is_empty() => {
                         self.launcher.over(&u.banner);
                         // It goes by itself; this is for one that doesn't.
@@ -743,6 +803,7 @@ mod tests {
         top: Arc<Mutex<(Vec<u32>, u32)>>,
         pressed: Arc<Mutex<Vec<u32>>>,
         over: Arc<Mutex<Vec<u32>>>,
+        missed: Arc<Mutex<Vec<(u32, u32, bool)>>>,
     }
     struct FakeBanner(Fake, u32);
     impl Drop for FakeBanner {
@@ -790,6 +851,9 @@ mod tests {
         }
         fn over(&self, b: &FakeBanner) {
             self.over.lock().unwrap().push(b.1);
+        }
+        fn missed(&self, m: Missed) {
+            self.missed.lock().unwrap().push((m.times, m.in_a_row, m.to_the_end));
         }
     }
     fn shown(n: &Notice) -> Banner {
@@ -977,6 +1041,34 @@ mod tests {
         assert_eq!(s.check(after(32_250)).end, [(id, false)], "said again, and logged once");
     }
 
+    #[test]
+    fn it_is_said_how_often_a_banner_was_hidden_and_for_how_many_looks() {
+        let f = Fake::default();
+        let s = BannerSink::new(f.clone());
+        let mut at = Instant::now();
+        assert!(s.session_started([1; 16], notice()));
+        let mut look = |looks: &str| {
+            for c in looks.chars() {
+                at += Duration::from_millis(250);
+                *f.seen.lock().unwrap() = Some(if c == 'h' { Look::Hidden } else { Look::Shown });
+                assert!(s.check(at).end.is_empty());
+            }
+            std::mem::take(&mut *f.missed.lock().unwrap())
+        };
+        assert_eq!(look("ssss"), []);
+        assert_eq!(look("h"), [], "not over yet");
+        assert_eq!(look("s"), [(1, 1, false)], "at once when it is seen again");
+        assert_eq!(look("hhs"), [], "within a second of the last");
+        assert_eq!(look("hs"), [(2, 2, false)], "what came meanwhile is said then");
+        assert_eq!(look("ssssss"), [], "once");
+        assert_eq!(look("hshhh"), [(1, 1, false)]);
+        s.session_ended([1; 16]);
+        assert_eq!(*f.missed.lock().unwrap(), [(1, 3, true)], "and the last at the end");
+        assert!(s.session_started([2; 16], notice()));
+        s.session_ended([2; 16]);
+        assert_eq!(f.missed.lock().unwrap().len(), 1, "nothing to say of one that was always seen");
+    }
+
     /// Looks four times a second for `ms`, and says how long it took until the session was to end, if it was.
     fn look_for(s: &BannerSink<Fake>, from: &mut Instant, ms: u64) -> Option<u64> {
         (0..ms / 250).find_map(|i| {
@@ -1103,7 +1195,7 @@ mod tests {
     #[test]
     fn what_windows_shows_decides_whether_a_banner_is_seen() {
         let seen = |f: &dyn Fn(&mut Seen, &mut Window)| {
-            let mut w = Window { answers: true, visible: true, at: [0, 980, 1920, 1080], screen: [0, 0, 1920, 1080], above: vec![], painted: (30, 48) };
+            let mut w = Window { answers: true, visible: true, at: [0, 980, 1920, 1080], screen: [0, 0, 1920, 1080], above: vec![], painted: (30, 48), moved: false };
             let mut s = Seen { secure: false, running: true, window: None };
             f(&mut s, &mut w);
             s.window = Some(w);
@@ -1138,9 +1230,33 @@ mod tests {
     }
 
     #[test]
+    fn a_banner_that_moves_during_a_look_is_looked_at_once_more() {
+        // What each look sees: how much is painted, and whether it moved meanwhile. Then the verdict, and how many looks it took.
+        let look = |looks: &[(usize, bool)]| {
+            let mut n = 0;
+            let seen = Seen::settled(|| {
+                let (painted, moved) = looks[n];
+                n += 1;
+                let w = Window { answers: true, visible: true, at: [0, 980, 1920, 1080], screen: [0, 0, 1920, 1080], above: vec![], painted: (painted, 96), moved };
+                Seen { secure: false, running: true, window: Some(w) }
+            });
+            (seen.judge(), n)
+        };
+        assert_eq!(look(&[(0, true), (60, false)]), (Look::Shown, 2), "drawn by the second look");
+        assert_eq!(look(&[(0, true), (60, true)]), (Look::Shown, 2));
+        assert_eq!(look(&[(0, false), (60, false)]), (Look::Hidden, 1), "blank where it is");
+        assert_eq!(look(&[(0, true), (0, false), (60, false)]), (Look::Hidden, 2), "blank where it went");
+        assert_eq!(look(&[(0, true), (0, true), (60, false)]), (Look::Hidden, 2), "it goes on moving");
+        assert_eq!(look(&[(60, true), (0, false)]), (Look::Shown, 1), "seen, though it moved");
+        // Gone is not hidden, and one that is gone by the second look is gone.
+        let none = || Seen { secure: false, running: true, window: None };
+        assert_eq!(Seen::settled(none).judge(), Look::Gone);
+    }
+
+    #[test]
     fn a_banner_has_started_once_it_is_painted() {
         let drawn = |secure, above, painted| {
-            let w = Window { answers: true, visible: true, at: [0, 980, 1920, 1080], screen: [0, 0, 1920, 1080], above, painted };
+            let w = Window { answers: true, visible: true, at: [0, 980, 1920, 1080], screen: [0, 0, 1920, 1080], above, painted, moved: false };
             Seen { secure, running: true, window: Some(w) }.drawn()
         };
         assert!(drawn(false, vec![], (30, 48)) && !drawn(false, vec![], (0, 48)));
@@ -1152,7 +1268,7 @@ mod tests {
     #[test]
     fn the_foot_is_clear_when_nothing_lies_where_the_banner_would_be() {
         let clear = |at: Rect, above: Vec<Rect>| {
-            let w = Window { answers: true, visible: true, at, screen: [0, 0, 1920, 1080], above, painted: (0, 0) };
+            let w = Window { answers: true, visible: true, at, screen: [0, 0, 1920, 1080], above, painted: (0, 0), moved: false };
             Seen { secure: false, running: true, window: Some(w) }.foot_clear()
         };
         let (band, tag, keyboard, clock) = ([0, 0, 1920, 100], [20, 20, 420, 80], [300, 700, 1600, 1080], [1500, 900, 1920, 1080]);

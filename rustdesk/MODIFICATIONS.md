@@ -36,7 +36,8 @@ change set is the difference from it.
 - **17 December.** The viewer's lock-screen key is refused (`src/server/input_service.rs`); a clock or ticker no longer restarts the sharpening
   of a still picture (`src/server/video_service/static_refresh.rs`, `src/server/video_service.rs`); a notice that is blank counts as not
   shown and is painted again, and is drawn only when its text changes (`src/mestra/notice_win.rs`);
-  the last picture of RustDesk's logo, in the unused windows, is blank (`src/ui.rs`).
+  the last picture of RustDesk's logo, in the unused windows, is blank (`src/ui.rs`); a notice that moves while the host
+  looks at it is looked at once more, and each time one was hidden is in the log (`mestra-host/src/notice.rs`, `src/mestra/notice_win.rs`).
 - **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side
   (`src/client*`), its updater (`src/updater*`), LAN discovery (`src/lan.rs`), the direct server in `src/rendezvous_mediator.rs` and the web
   console's client (`src/hbbs_http*`), which has no server to ask. `--cm` and `--whiteboard` return at once. `libs/remote_printer` and

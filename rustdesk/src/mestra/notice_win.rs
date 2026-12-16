@@ -10,7 +10,7 @@
 //!   corner tag; a touch opens it again. When the last session has ended it says so for five seconds. A screen with no mouse or touch
 //!   gets no button.
 
-use mestra_host::notice::{self, detail, headline, tag, BannerLauncher, BannerSink, Look, Notice, Rect, Seen, Window, FOLD_AFTER_SECS};
+use mestra_host::notice::{self, detail, headline, tag, BannerLauncher, BannerSink, Look, Missed, Notice, Rect, Seen, Window, FOLD_AFTER_SECS};
 use hbb_common::chrono;
 use super::child_win::{self, Child};
 use std::io::{BufRead, Write};
@@ -77,7 +77,7 @@ impl BannerLauncher for WinLauncher {
     }
 
     fn look(&self, banner: &Child) -> Look {
-        let seen = on_desktop(|| see(banner));
+        let seen = on_desktop(|| Seen::settled(|| see(banner)));
         let look = seen.judge();
         if look != Look::Shown {
             hbb_common::throttled_log!(Duration::from_secs(1), warn, "mestra notice: {look:?}: {}", said(&seen));
@@ -112,6 +112,10 @@ impl BannerLauncher for WinLauncher {
 
     fn over(&self, banner: &Child) {
         banner.write(notice::OVER);
+    }
+
+    fn missed(&self, m: Missed) {
+        hbb_common::log::warn!("mestra notice: {}", told(m));
     }
 }
 
@@ -201,18 +205,24 @@ unsafe fn is_cloaked(hwnd: HWND) -> bool {
 fn said(seen: &Seen) -> String {
     let w = match &seen.window {
         Some(w) => format!(
-            "painted {} of {}, at {:?}, screen {:?}, visible {}, answers {}, windows above {}",
+            "painted {} of {}, at {:?}, screen {:?}, visible {}, answers {}, windows above {}, moved {}",
             w.painted.0,
             w.painted.1,
             w.at,
             w.screen,
             w.visible,
             w.answers,
-            w.above.len()
+            w.above.len(),
+            w.moved
         ),
         None => "no window".to_owned(),
     };
     format!("secure desktop {}, running {}, {w}", seen.secure, seen.running)
+}
+
+fn told(m: Missed) -> String {
+    let now = if m.to_the_end { "to the session's end" } else { "seen again" };
+    format!("was hidden {} times, {} looks in a row at most, {now}", m.times, m.in_a_row)
 }
 
 /// Longer than a window that is well takes to answer; `mestra_host::notice` allows for a busy PC.
@@ -232,12 +242,13 @@ fn see(b: &Child) -> Seen {
     }
     // SAFETY: plain queries of windows, which may go away at any time: each then fails by itself.
     unsafe {
-        seen.window = window_of(b).map(|h| look_at(h));
+        seen.window = window_of(b).map(|h| look_at(h, |at| painted(at)));
     }
     seen
 }
 
-unsafe fn look_at(hwnd: HWND) -> Window {
+/// `read` counts the points of that part of the screen that have the banner's colour ([`painted`]).
+unsafe fn look_at(hwnd: HWND, read: impl FnOnce(Rect) -> (usize, usize)) -> Window {
     let (mut alpha, mut how) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default());
     let opaque = GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut how)).is_ok() && how == LWA_ALPHA && alpha == 255;
     let at = rect_of(hwnd).unwrap_or_default();
@@ -261,13 +272,15 @@ unsafe fn look_at(hwnd: HWND) -> Window {
         }
     }
     let answers = SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ANSWER_MS, None).0 != 0;
+    let painted = read(at);
     Window {
         answers,
         visible: IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) && opaque && is_input_desktop(),
         at,
         screen: [0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)],
-        painted: painted(at),
+        painted,
         above,
+        moved: rect_of(hwnd) != Some(at),
     }
 }
 
@@ -650,6 +663,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     match msg {
         WM_ERASEBKGND => LRESULT(1), // paint covers all of it
         WM_PAINT => {
+            #[cfg(test)]
+            if tests::not_drawn_yet() {
+                return LRESULT(0); // Windows asks again at once
+            }
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
@@ -827,6 +844,17 @@ mod tests {
         pub static PC: Cell<Option<(i32, i32, bool)>> = const { Cell::new(None) };
     }
 
+    /// While set, the notice's window has its new size and is not drawn.
+    static UNDRAWN: AtomicBool = AtomicBool::new(false);
+
+    pub fn not_drawn_yet() -> bool {
+        let wait = UNDRAWN.load(SeqCst);
+        if wait {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait
+    }
+
     /// There is one [`VIEW`] and one class.
     static ONE: Mutex<()> = Mutex::new(());
 
@@ -884,7 +912,7 @@ mod tests {
             let hwnd = start(v);
             let known = || v.drawn.lock().unwrap().is_some();
             let waits = || GetUpdateRect(hwnd, None, false).as_bool();
-            assert_eq!(look_at(hwnd).painted.1, 96, "the host looks, also with nothing above it");
+            assert_eq!(look_at(hwnd, |at| painted(at)).painted.1, 96, "the host looks, also with nothing above it");
             let _ = UpdateWindow(hwnd);
             assert_eq!((known(), waits()), (true, false));
 
@@ -944,12 +972,15 @@ mod tests {
 
     #[test]
     fn the_log_says_what_was_seen_in_numbers() {
-        let at = |x| Window { answers: true, visible: false, at: [0, 699, 1024, 768], screen: [0, 0, 1024, 768], above: vec![[0, 0, 9, 9]; 2], painted: (x, 96) };
+        let at = |x| Window { answers: true, visible: false, at: [0, 699, 1024, 768], screen: [0, 0, 1024, 768], above: vec![[0, 0, 9, 9]; 2], painted: (x, 96), moved: true };
         assert_eq!(
             said(&Seen { secure: false, running: true, window: Some(at(7)) }),
-            "secure desktop false, running true, painted 7 of 96, at [0, 699, 1024, 768], screen [0, 0, 1024, 768], visible false, answers true, windows above 2"
+            "secure desktop false, running true, painted 7 of 96, at [0, 699, 1024, 768], screen [0, 0, 1024, 768], visible false, answers true, windows above 2, moved true"
         );
         assert_eq!(said(&Seen { secure: true, running: false, window: None }), "secure desktop true, running false, no window");
+        let m = Missed { times: 2, in_a_row: 1, to_the_end: false };
+        assert_eq!(told(m), "was hidden 2 times, 1 looks in a row at most, seen again");
+        assert_eq!(told(Missed { to_the_end: true, ..m }), "was hidden 2 times, 1 looks in a row at most, to the session's end");
     }
 
     /// The host must never take a notice that is painted for a blank one: it would end the session. Every shape of it, with no text and with
@@ -1018,6 +1049,152 @@ mod tests {
         SetProcessWindowStation(station).expect("the station");
         let desktop = OpenDesktopW(w!("Default"), Default::default(), false, ALL).expect("its desktop");
         SetThreadDesktop(desktop).expect("the desktop");
+    }
+
+    /// The real window on a thread of its own, as in its process. `f` gets it folded and drawn.
+    unsafe fn while_it_runs(f: impl FnOnce(HWND, &'static View)) {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        to_the_screen();
+        UNDRAWN.store(false, SeqCst);
+        let v = view(&format!("0 1 0 3600 7200 {}", Who { name: "A Person With A Name".repeat(3), ..Default::default() }.encode().join(" ")), Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let window = std::thread::spawn(move || unsafe {
+            to_the_screen();
+            let hwnd = start(v);
+            tx.send(hwnd.0 as usize).unwrap();
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, None, 0, 0).as_bool() {
+                DispatchMessageW(&m);
+            }
+            let _ = UnregisterClassW(CLASS, GetModuleHandleW(PCWSTR::null()).ok().map(Into::into));
+        });
+        let hwnd = HWND(rx.recv().unwrap() as *mut _);
+        turn(hwnd, true);
+        drawn(hwnd);
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(hwnd, v)));
+        UNDRAWN.store(false, SeqCst);
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        window.join().unwrap();
+        if let Err(e) = done {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    /// Folds it or opens it, and waits until it has its new size.
+    unsafe fn turn(hwnd: HWND, fold: bool) {
+        let was = rect_of(hwnd);
+        post(hwnd, fold);
+        wait_for("its new size", || rect_of(hwnd) != was);
+    }
+
+    unsafe fn post(hwnd: HWND, fold: bool) {
+        let (msg, wp) = if fold { (WM_TIMER, TIMER_FOLD) } else { (WM_SAID, 0) };
+        PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(0)).unwrap();
+    }
+
+    unsafe fn drawn(hwnd: HWND) {
+        wait_for("a drawing", || !GetUpdateRect(hwnd, None, false).as_bool());
+        SendMessageW(hwnd, WM_NULL, None, None); // and its end
+    }
+
+    fn wait_for(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..5000 {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("never {what}");
+    }
+
+    /// A service's desktop is never the one that is shown: only there it counts as shown.
+    fn sight(mut window: Window) -> Seen {
+        window.visible |= !is_input_desktop();
+        Seen { secure: false, running: true, window: Some(window) }
+    }
+
+    /// The fault of 17 December on the test PC: the notice opened for a new text between the two halves of a look, and the host took it for blank.
+    /// `read` is what the screen shows at a place.
+    unsafe fn opens_during_a_look(hwnd: HWND, read: &dyn Fn(Rect) -> (usize, usize)) {
+        // The notice opens once the look has its place, and is drawn after `undrawn` looks have read the screen.
+        let look = |undrawn: usize, again: bool| {
+            turn_back(hwnd);
+            UNDRAWN.store(true, SeqCst);
+            let (n, mut seen) = (Cell::new(0), vec![]);
+            let mut see = || {
+                let w = look_at(hwnd, |at| {
+                    n.set(n.get() + 1);
+                    if n.get() == 1 {
+                        turn(hwnd, false);
+                    }
+                    let got = read(at);
+                    if n.get() == undrawn {
+                        UNDRAWN.store(false, SeqCst);
+                    }
+                    got
+                });
+                seen.push((w.painted.0, w.moved, w.answers));
+                sight(w)
+            };
+            let judged = if again { Seen::settled(see) } else { see() }.judge();
+            UNDRAWN.store(false, SeqCst);
+            println!("\nLOOK undrawn for {undrawn}, again {again}: {judged:?} {seen:?}");
+            (judged, seen.len())
+        };
+        assert_eq!(look(1, false).0, Look::Hidden, "one look takes it for blank");
+        assert_eq!(look(1, true), (Look::Shown, 2), "the second look finds it drawn");
+        assert_eq!(look(usize::MAX, true), (Look::Hidden, 2), "one that stays blank is hidden");
+
+        // It folds and opens at every look, and is never drawn.
+        turn_back(hwnd);
+        UNDRAWN.store(true, SeqCst);
+        let mut n = 0;
+        let judged = Seen::settled(|| {
+            n += 1;
+            sight(look_at(hwnd, |at| {
+                turn(hwnd, n % 2 == 0);
+                read(at)
+            }))
+        })
+        .judge();
+        assert_eq!((judged, n), (Look::Hidden, 2), "one that goes on moving is hidden");
+        UNDRAWN.store(false, SeqCst);
+    }
+
+    /// Folded and drawn, whatever it was.
+    unsafe fn turn_back(hwnd: HWND) {
+        UNDRAWN.store(false, SeqCst);
+        if !VIEW.get().unwrap().folded.load(SeqCst) {
+            turn(hwnd, true);
+        }
+        drawn(hwnd);
+        std::thread::sleep(Duration::from_millis(60)); // and on the screen
+    }
+
+    /// The window, its messages and its drawing are real. The screen isn't, as a build service has none: here a window shows its picture once it
+    /// is drawn, and nothing of it before.
+    #[test]
+    fn a_notice_that_opens_during_a_look_is_not_taken_for_blank() {
+        unsafe {
+            while_it_runs(|hwnd, v| {
+                opens_during_a_look(hwnd, &|at| {
+                    if rect_of(hwnd) != Some(at) || GetUpdateRect(hwnd, None, false).as_bool() {
+                        return (0, 96);
+                    }
+                    let dc = GetDC(None);
+                    let (mem, whole) = (CreateCompatibleDC(Some(dc)), RECT { left: 0, top: 0, right: at[2] - at[0], bottom: at[3] - at[1] });
+                    let bmp = CreateCompatibleBitmap(dc, whole.right, whole.bottom);
+                    let old = SelectObject(mem, bmp.into());
+                    assert!(draw(mem, v, &whole));
+                    let n = painted_on(mem, [0, 0, whole.right, whole.bottom]);
+                    SelectObject(mem, old);
+                    let _ = DeleteObject(bmp.into());
+                    let _ = DeleteDC(mem);
+                    ReleaseDC(None, dc);
+                    n
+                })
+            })
+        }
     }
 
     unsafe fn on_top(hwnd: HWND) -> bool {
