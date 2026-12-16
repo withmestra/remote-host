@@ -2904,6 +2904,9 @@ impl Connection<'_> {
                 let sid = adm.admitted.ticket.session_id;
                 // Registered first, so an END or HOLD that arrives while the notice comes up is not missed.
                 crate::mestra::signal::register(sid, self.inner.id());
+                if matches!(kind, SessionKind::Desktop) {
+                    crate::mestra::signal::is_main(self.inner.id());
+                }
                 // `Drop` unregisters and takes the notice down on any exit from here.
                 self.mestra_session = Some(sid);
                 // The notice is on the screen before anything of it is shared; without it there is no session.

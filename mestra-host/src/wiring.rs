@@ -66,3 +66,11 @@ fn a_connection_that_holds_too_many_keys_has_the_oldest_let_go_of() {
     assert!(has(f, "key_down.press(conn, record_key, Instant::now())") && has(f, "evicted.push(over)"));
     assert!(has(INPUT, "fn release_evicted()"));
 }
+
+#[test]
+fn only_a_desktop_connection_is_marked_as_the_sessions_main_one_and_the_viewers_close_reason_is_passed_on() {
+    assert!(has(CONNECTION, "crate::mestra::signal::is_main(self.inner.id());"));
+    let f = body(CONNECTION, "async fn on_message(&mut self, msg: Message)");
+    assert!(has(f, "if self.authorized {") && has(f, "crate::mestra::signal::viewer_closed(self.inner.id());"));
+    assert!(has(CONNECTION, "if matches!(kind, SessionKind::Desktop) {"));
+}

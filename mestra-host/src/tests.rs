@@ -887,8 +887,8 @@ fn a_press_the_viewer_never_let_go_is_found_by_its_age_and_a_repeat_does_not_ren
     assert_eq!(keys.older_than(t + Duration::from_secs(360), Duration::from_secs(360)), vec![65]);
 }
 
-/// The viewer's own End, or its tab closing, reaches the host as the viewer's close reason; that is not a link that dropped (which
-/// reaches it as a closed or failed stream), and not the viewer answering the host's own end.
+/// The viewer's own End, or its tab closing, reaches the host as the viewer's close reason on the session's desktop connection; that is not a
+/// link that dropped (a closed or failed stream), not a file connection closing, and not the viewer answering the host's own end.
 #[test]
 fn a_session_the_viewer_closed_is_told_as_that_and_a_dropped_link_is_not() {
     use crate::sessions::{Registry, LIMIT, SCREEN, VIEWER};
@@ -897,29 +897,40 @@ fn a_session_the_viewer_closed_is_told_as_that_and_a_dropped_link_is_not() {
     let now = std::time::Instant::now();
     for (s, conn) in [(a, 10), (b, 20), (c, 30), (d, 40)] {
         r.register(s, conn, now);
+        r.is_main(conn);
     }
-    r.register(a, 11, now); // a also has a file connection
-    r.viewer_closed(10); // a: the viewer closed one of two
+    r.register(a, 11, now); // a also has a file connection, which is not its main one
+    r.viewer_closed(11); // a: the viewer closed the file connection only
     r.viewer_closed(99); // not a connection of ours
     r.end(&b, LIMIT);
     r.viewer_closed(20); // b: the host ended it first
-    r.viewer_closed(30); // c: the viewer closed it
+    r.viewer_closed(30); // c: the viewer closed its desktop
     // d: the link dropped; nothing is said, only the connection goes
     for (s, conn) in [(b, 20), (c, 30), (d, 40)] {
         r.unregister(&s, conn);
     }
-    assert_eq!(r.take_ended(), [(c, VIEWER)], "a still has a connection open, and only c was the viewer's doing");
+    assert_eq!(r.take_ended(), [(c, VIEWER)], "only c was the viewer's doing");
+    // a's desktop then drops: still not the viewer's doing.
     r.unregister(&a, 10);
-    assert!(r.take_ended().is_empty(), "a's file connection is still open");
     r.unregister(&a, 11);
-    assert_eq!(r.take_ended(), [(a, VIEWER)], "all of a is gone, and told once");
+    assert!(r.take_ended().is_empty(), "a file connection closing never counts, and a dropped desktop never does");
     assert!(r.take_ended().is_empty());
     // At the screen wins over the viewer's reply to it.
     r.register(a, 12, now);
+    r.is_main(12);
     r.end(&a, SCREEN);
     r.viewer_closed(12); // the viewer sees it is ended and closes too: the host had ended it already
     r.unregister(&a, 12);
     assert_eq!(r.take_ended(), [(a, SCREEN)]);
+    // The viewer closes the desktop while a file connection is still open: told once the session has no connection left.
+    r.register(b, 21, now);
+    r.is_main(21);
+    r.register(b, 22, now);
+    r.viewer_closed(21);
+    r.unregister(&b, 21);
+    assert!(r.take_ended().is_empty(), "b still has a connection open");
+    r.unregister(&b, 22);
+    assert_eq!(r.take_ended(), [(b, VIEWER)]);
     assert!(crate::sessions::reason(VIEWER).is_none(), "the Player can't give it");
 }
 

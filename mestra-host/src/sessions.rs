@@ -44,6 +44,8 @@ pub struct Registry {
     at_screen: HashSet<[u8; 16]>,
     /// Sessions whose viewer closed them (it sent its close reason) that no `STATUS ended` has named yet.
     by_viewer: HashSet<[u8; 16]>,
+    /// The connections that carry the session's screen (a desktop session), as against a file or other one beside it.
+    main: HashSet<i32>,
     used: HashMap<[u8; 16], Used>,
 }
 
@@ -65,9 +67,17 @@ impl Registry {
         }
     }
 
+    /// The connection carries the session's screen. Only the viewer closing that one is the viewer ending the session.
+    pub fn is_main(&mut self, conn: i32) {
+        if self.open.values().any(|c| c.contains(&conn)) {
+            self.main.insert(conn);
+        }
+    }
+
     /// The connection is gone.
     pub fn unregister(&mut self, session: &[u8; 16], conn: i32) {
         self.ended.remove(&conn);
+        self.main.remove(&conn);
         if let Some(conns) = self.open.get_mut(session) {
             conns.remove(&conn);
             if conns.is_empty() {
@@ -121,9 +131,10 @@ impl Registry {
     }
 
     /// The viewer sent its close reason on this connection: it ended the session, which is not a link that dropped. Nothing for a
-    /// connection that is not open (not logged in) or that was already told to end (the viewer answering our own end is not its choice).
+    /// connection that is not open (not logged in), that is not the session's main one (a file connection closing is not the session
+    /// ending), or that was already told to end (the viewer answering our own end is not its choice).
     pub fn viewer_closed(&mut self, conn: i32) {
-        if self.ended.contains_key(&conn) || self.by_viewer.len() >= MAX_LISTED {
+        if !self.main.contains(&conn) || self.ended.contains_key(&conn) || self.by_viewer.len() >= MAX_LISTED {
             return;
         }
         if let Some(session) = self.open.iter().find(|(_, c)| c.contains(&conn)).map(|(s, _)| *s) {

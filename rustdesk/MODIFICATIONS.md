@@ -43,7 +43,8 @@ change set is the difference from it.
   waited for a six-minute timeout and a button was never let go (`mestra-host/src/held.rs`, `src/server/input_service.rs`,
   `src/server/connection.rs`).
 - The host tells the Player, in `STATUS ended`, which sessions the viewer closed itself: the viewer's close reason, as against a dropped link
-  (`mestra-host/src/sessions.rs`, `mestra-host/src/control.rs`, `src/mestra/signal.rs`, `src/server/connection.rs`).
+  (`mestra-host/src/sessions.rs`, `mestra-host/src/control.rs`, `src/mestra/signal.rs`, `src/server/connection.rs`); only the close of the session's
+  desktop connection counts, not a file connection's.
 - A look made while Windows shows its secure desktop, or as it switches to or from it, no longer counts as the notice hidden by a window: the
   desktop is asked at the start and the end of a look, and for half a second after; such a look is neutral, neither adding to the time the
   notice was unseen nor taking any off, and one that found it hidden is logged and counted as a hidden look (`mestra-host/src/notice.rs`,

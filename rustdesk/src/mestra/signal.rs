@@ -23,6 +23,11 @@ pub fn register(session_id: [u8; 16], conn_id: i32) {
     REGISTRY.lock().unwrap().register(session_id, conn_id, Instant::now());
 }
 
+/// The connection carries the session's screen (a desktop session): its viewer closing it is the viewer ending the session.
+pub fn is_main(conn_id: i32) {
+    REGISTRY.lock().unwrap().is_main(conn_id);
+}
+
 /// The session may control the screen (see `Registry::controls`).
 pub fn controls(session_id: &[u8; 16]) {
     REGISTRY.lock().unwrap().controls(session_id, Instant::now());
