@@ -3,9 +3,9 @@
 //! * [`ProcessNotice`] (in the `--server` process, a SYSTEM token in the console session) is the `NoticeSink`: it starts
 //!   `mestra-remote.exe --notice` as the console user for each session (`child_win`), waits until that process shows its window, and tells it
 //!   what to say through a pipe. A banner that does not come up refuses the session. Several times a second it looks whether the banner can
-//!   really be seen, puts it back on top, sends it to the top edge of the screen or starts it again, and ends the session when none of
+//!   really be seen, puts it back on top, sends it to the top edge of the primary screen or starts it again, and ends the session when none of
 //!   that works within two seconds (`mestra::watch_sessions`).
-//! * [`run`] is the `--notice` process: one topmost, never-focused band across the foot of the screen with the texts of
+//! * [`run`] is the `--notice` process: one topmost, never-focused band across the foot of the primary screen with the texts of
 //!   `mestra_host::notice` and an "End now" button, which ends that session and does nothing else. After ten seconds it folds to a small
 //!   corner tag; a touch opens it again. When the last session has ended it says so for five seconds. A screen with no mouse or touch
 //!   gets no button.
@@ -77,7 +77,7 @@ impl BannerLauncher for WinLauncher {
     }
 
     fn look(&self, banner: &Child) -> Look {
-        let seen = on_desktop(|| Seen::settled(|| see(banner)));
+        let seen = on_desktop(|| look_again(|| see(banner)));
         let look = seen.judge();
         if look != Look::Shown {
             hbb_common::throttled_log!(Duration::from_secs(1), warn, "mestra notice: {look:?}: {}", said(&seen));
@@ -205,7 +205,7 @@ unsafe fn is_cloaked(hwnd: HWND) -> bool {
 fn said(seen: &Seen) -> String {
     let w = match &seen.window {
         Some(w) => format!(
-            "painted {} of {}, at {:?}, screen {:?}, visible {}, answers {}, windows above {}, moved {}",
+            "painted {} of {}, at {:?}, screen {:?}, visible {}, answers {}, windows above {}, moved {}, covered {}",
             w.painted.0,
             w.painted.1,
             w.at,
@@ -213,7 +213,8 @@ fn said(seen: &Seen) -> String {
             w.visible,
             w.answers,
             w.above.len(),
-            w.moved
+            w.moved,
+            w.covered()
         ),
         None => "no window".to_owned(),
     };
@@ -221,12 +222,27 @@ fn said(seen: &Seen) -> String {
 }
 
 fn told(m: Missed) -> String {
-    let now = if m.to_the_end { "to the session's end" } else { "seen again" };
+    let now = if m.to_the_end { "to the session's end" } else { "no longer hidden" };
     format!("was hidden {} times, {} looks in a row at most, {now}", m.times, m.in_a_row)
 }
 
 /// Longer than a window that is well takes to answer; `mestra_host::notice` allows for a busy PC.
 const ANSWER_MS: u32 = 150;
+
+/// Before the second look: its drawing, and the next picture of a slow screen (33 ms at 30 Hz). The sink's lock is held meanwhile, so a session's
+/// end or a new text waits for it. A session's input and pictures take no such lock.
+const REDRAWN: Duration = Duration::from_millis(100);
+
+/// [`Seen::settled`], with that wait.
+fn look_again(mut see: impl FnMut() -> Seen) -> Seen {
+    let mut again = false;
+    Seen::settled(|| {
+        if std::mem::replace(&mut again, true) {
+            std::thread::sleep(REDRAWN);
+        }
+        see()
+    })
+}
 
 /// The banner has its window up and has painted it, whatever may lie over it.
 fn is_up(b: &Child) -> bool {
@@ -975,11 +991,13 @@ mod tests {
         let at = |x| Window { answers: true, visible: false, at: [0, 699, 1024, 768], screen: [0, 0, 1024, 768], above: vec![[0, 0, 9, 9]; 2], painted: (x, 96), moved: true };
         assert_eq!(
             said(&Seen { secure: false, running: true, window: Some(at(7)) }),
-            "secure desktop false, running true, painted 7 of 96, at [0, 699, 1024, 768], screen [0, 0, 1024, 768], visible false, answers true, windows above 2, moved true"
+            "secure desktop false, running true, painted 7 of 96, at [0, 699, 1024, 768], screen [0, 0, 1024, 768], visible false, answers true, windows above 2, moved true, covered false"
         );
+        let behind = Window { above: vec![[0, 0, 1024, 700]], ..at(7) };
+        assert!(said(&Seen { secure: false, running: true, window: Some(behind) }).ends_with("windows above 1, moved true, covered true"));
         assert_eq!(said(&Seen { secure: true, running: false, window: None }), "secure desktop true, running false, no window");
         let m = Missed { times: 2, in_a_row: 1, to_the_end: false };
-        assert_eq!(told(m), "was hidden 2 times, 1 looks in a row at most, seen again");
+        assert_eq!(told(m), "was hidden 2 times, 1 looks in a row at most, no longer hidden");
         assert_eq!(told(Missed { to_the_end: true, ..m }), "was hidden 2 times, 1 looks in a row at most, to the session's end");
     }
 
@@ -1113,43 +1131,54 @@ mod tests {
         Seen { secure: false, running: true, window: Some(window) }
     }
 
-    /// The fault of 17 December on the test PC: the notice opened for a new text between the two halves of a look, and the host took it for blank.
+    /// The notice opens for a new text just before a look or between its two halves. A single look can take it for blank.
     /// `read` is what the screen shows at a place.
     unsafe fn opens_during_a_look(hwnd: HWND, read: &dyn Fn(Rect) -> (usize, usize)) {
-        // The notice opens once the look has its place, and is drawn after `undrawn` looks have read the screen.
-        let look = |undrawn: usize, again: bool| {
+        // The notice opens once the look has its place, or just `before` it, and is drawn after `undrawn` looks have read the screen.
+        let look = |undrawn: usize, again: bool, before: bool| {
             turn_back(hwnd);
             UNDRAWN.store(true, SeqCst);
+            if before {
+                turn(hwnd, false);
+            }
+            let mut read_at: Vec<Instant> = vec![];
             let (n, mut seen) = (Cell::new(0), vec![]);
             let mut see = || {
                 let w = look_at(hwnd, |at| {
                     n.set(n.get() + 1);
-                    if n.get() == 1 {
+                    if let Some(first) = read_at.last() {
+                        assert!(first.elapsed() >= REDRAWN, "the screen has had time for a new picture");
+                    }
+                    if n.get() == 1 && !before {
                         turn(hwnd, false);
                     }
                     let got = read(at);
                     if n.get() == undrawn {
                         UNDRAWN.store(false, SeqCst);
                     }
+                    read_at.push(Instant::now());
                     got
                 });
                 seen.push((w.painted.0, w.moved, w.answers));
                 sight(w)
             };
-            let judged = if again { Seen::settled(see) } else { see() }.judge();
+            let began = Instant::now();
+            let judged = if again { look_again(see) } else { see() }.judge();
             UNDRAWN.store(false, SeqCst);
-            println!("\nLOOK undrawn for {undrawn}, again {again}: {judged:?} {seen:?}");
+            println!("\nLOOK undrawn for {undrawn}, again {again}, opened before {before}: {judged:?} {seen:?} in {:?}", began.elapsed());
+            assert_eq!(seen[0].1, !before, "the look says whether it moved");
             (judged, seen.len())
         };
-        assert_eq!(look(1, false).0, Look::Hidden, "one look takes it for blank");
-        assert_eq!(look(1, true), (Look::Shown, 2), "the second look finds it drawn");
-        assert_eq!(look(usize::MAX, true), (Look::Hidden, 2), "one that stays blank is hidden");
+        assert_eq!(look(1, false, false).0, Look::Hidden, "one look takes it for blank");
+        assert_eq!(look(1, true, false), (Look::Shown, 2), "the second look finds it drawn");
+        assert_eq!(look(1, true, true), (Look::Shown, 2), "also when it had its new size before the look, and did not move");
+        assert_eq!(look(usize::MAX, true, false), (Look::Hidden, 2), "one that stays blank is hidden");
 
         // It folds and opens at every look, and is never drawn.
         turn_back(hwnd);
         UNDRAWN.store(true, SeqCst);
         let mut n = 0;
-        let judged = Seen::settled(|| {
+        let judged = look_again(|| {
             n += 1;
             sight(look_at(hwnd, |at| {
                 turn(hwnd, n % 2 == 0);

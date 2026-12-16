@@ -295,11 +295,11 @@ pub trait BannerLauncher: Send + Sync {
     fn pressed(&self, banner: &Self::Banner) -> bool;
     /// Tells the banner its session has ended ([`OVER`]). Must not block.
     fn over(&self, banner: &Self::Banner);
-    /// For the log: a banner has been hidden. Said once it is seen again or its session has ended, and at most once a second for a session that goes on.
+    /// For the log: a banner has been hidden or gone. Said once it is neither any more or its session has ended, and at most once a second for a session that goes on.
     fn missed(&self, _: Missed) {}
 }
 
-/// How a banner was hidden since this was last said.
+/// How a banner was hidden, or gone, since this was last said.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Missed {
     pub times: u32,
@@ -370,7 +370,8 @@ impl Window {
         self.painted.0 > 0 && self.painted.0 * least.1 >= self.painted.1 * least.0
     }
 
-    fn covered(&self) -> bool {
+    /// A window above it lies over part of it.
+    pub fn covered(&self) -> bool {
         self.above.iter().any(|o| meet(*o, self.at))
     }
 }
@@ -402,11 +403,12 @@ impl Seen {
         }
     }
 
-    /// What `see` sees of a banner. One that folds, opens or is sent to the other edge during the look is looked at once more: for a moment it has
-    /// its new size and is not drawn yet. The second look counts whatever it finds, so one that is blank or goes on moving is hidden.
+    /// What `see` sees of a banner. One that is hidden with nothing over it, or that folds, opens or goes to the other edge during the look, is
+    /// looked at once more: for a moment it has its new size and is not drawn yet. The second look counts whatever it finds, so one that stays
+    /// blank or goes on moving is hidden. `see` waits before the second look, for the drawing and the screen's next picture.
     pub fn settled(mut see: impl FnMut() -> Seen) -> Seen {
         let seen = see();
-        if seen.judge() == Look::Hidden && seen.window.as_ref().is_some_and(|w| w.moved) {
+        if seen.judge() == Look::Hidden && seen.window.as_ref().is_some_and(|w| w.moved || !w.covered()) {
             return see();
         }
         seen
@@ -485,7 +487,7 @@ impl<B> Up<B> {
 
     /// What there is to say now of the looks that didn't see it, `look` being the latest.
     fn missed(&mut self, look: Look, now: Instant) -> Option<Missed> {
-        if look == Look::Hidden {
+        if matches!(look, Look::Hidden | Look::Gone) {
             self.hidden += 1;
             self.missed.times += u32::from(self.hidden == 1);
             self.missed.in_a_row = self.missed.in_a_row.max(self.hidden);
@@ -1057,7 +1059,7 @@ mod tests {
         };
         assert_eq!(look("ssss"), []);
         assert_eq!(look("h"), [], "not over yet");
-        assert_eq!(look("s"), [(1, 1, false)], "at once when it is seen again");
+        assert_eq!(look("s"), [(1, 1, false)], "at once when it is no longer hidden");
         assert_eq!(look("hhs"), [], "within a second of the last");
         assert_eq!(look("hs"), [(2, 2, false)], "what came meanwhile is said then");
         assert_eq!(look("ssssss"), [], "once");
@@ -1067,6 +1069,17 @@ mod tests {
         assert!(s.session_started([2; 16], notice()));
         s.session_ended([2; 16]);
         assert_eq!(f.missed.lock().unwrap().len(), 1, "nothing to say of one that was always seen");
+        // Hidden, then gone: it is not back yet.
+        assert!(s.session_started([3; 16], notice()));
+        for look in [Look::Hidden, Look::Gone, Look::Gone] {
+            at += Duration::from_millis(250);
+            *f.seen.lock().unwrap() = Some(look);
+            s.check(at);
+        }
+        assert_eq!(f.missed.lock().unwrap().len(), 1, "a banner that is gone can't be seen");
+        *f.seen.lock().unwrap() = Some(Look::Shown);
+        s.check(at + Duration::from_millis(250));
+        assert_eq!(f.missed.lock().unwrap()[1..], [(1, 3, false)]);
     }
 
     /// Looks four times a second for `ms`, and says how long it took until the session was to end, if it was.
@@ -1230,21 +1243,27 @@ mod tests {
     }
 
     #[test]
-    fn a_banner_that_moves_during_a_look_is_looked_at_once_more() {
+    fn a_banner_that_is_blank_or_moves_is_looked_at_once_more() {
         // What each look sees: how much is painted, and whether it moved meanwhile. Then the verdict, and how many looks it took.
-        let look = |looks: &[(usize, bool)]| {
+        let over = |above: &[Rect], looks: &[(usize, bool)]| {
             let mut n = 0;
             let seen = Seen::settled(|| {
                 let (painted, moved) = looks[n];
                 n += 1;
-                let w = Window { answers: true, visible: true, at: [0, 980, 1920, 1080], screen: [0, 0, 1920, 1080], above: vec![], painted: (painted, 96), moved };
+                let w = Window { answers: true, visible: true, at: [0, 980, 1920, 1080], screen: [0, 0, 1920, 1080], above: above.to_vec(), painted: (painted, 96), moved };
                 Seen { secure: false, running: true, window: Some(w) }
             });
             (seen.judge(), n)
         };
+        let look = |looks: &[(usize, bool)]| over(&[], looks);
         assert_eq!(look(&[(0, true), (60, false)]), (Look::Shown, 2), "drawn by the second look");
         assert_eq!(look(&[(0, true), (60, true)]), (Look::Shown, 2));
-        assert_eq!(look(&[(0, false), (60, false)]), (Look::Hidden, 1), "blank where it is");
+        assert_eq!(look(&[(0, false), (60, false)]), (Look::Shown, 2), "it had its new size before the first look");
+        assert_eq!(look(&[(0, false), (0, false), (60, false)]), (Look::Hidden, 2), "blank where it is");
+        let player = [0, 0, 1920, 1080];
+        assert_eq!(over(&[player], &[(0, false), (60, false)]), (Look::Hidden, 1), "behind another window: no second chance");
+        assert_eq!(over(&[player], &[(0, true), (60, false)]), (Look::Shown, 2), "unless it moved");
+        assert_eq!(over(&[[0, 0, 1920, 980]], &[(0, false), (60, false)]), (Look::Shown, 2), "that window is beside it");
         assert_eq!(look(&[(0, true), (0, false), (60, false)]), (Look::Hidden, 2), "blank where it went");
         assert_eq!(look(&[(0, true), (0, true), (60, false)]), (Look::Hidden, 2), "it goes on moving");
         assert_eq!(look(&[(60, true), (0, false)]), (Look::Shown, 1), "seen, though it moved");
