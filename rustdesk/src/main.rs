@@ -18,6 +18,20 @@ fn main() {
 
 #[cfg(not(any(target_os = "android", target_os = "ios", feature = "flutter")))]
 fn main() -> std::process::ExitCode {
+    // Mestra Remote: the H.264 probe, run by the host as a child process. Before everything else: of all that, it needs only
+    // the limits on where DLLs are loaded from, which it sets first.
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args().skip(1);
+        match args.next().as_deref() {
+            Some(scrap::h264::child::CHECK_ARG) => {
+                scrap::h264::child::main(&args.collect::<Vec<_>>(), platform::windows::bootstrap)
+            }
+            // The host has GPU drivers in it for hours.
+            Some("--server") => scrap::h264::child::no_dialogs(),
+            _ => {}
+        }
+    }
     #[cfg(windows)]
     if let Some(exit_code) = platform::handle_service_control() {
         return exit_code;

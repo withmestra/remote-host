@@ -5,7 +5,7 @@ fn build_windows() {
     let mut build = cc::Build::new();
     if !cfg!(feature = "flutter") {
         build.cpp(true).std("c++17").define("RUSTDESK_SCITER", None);
-        println!("cargo:rerun-if-changed=flutter/windows/runner/service_control.h");
+        println!("cargo:rerun-if-changed=src/platform/service_control.h");
     }
     build.file(file).file(file2).compile("windows");
     println!("cargo:rustc-link-lib=WtsApi32");
@@ -32,8 +32,7 @@ fn build_manifest() {
     use std::io::Write;
     if std::env::var("PROFILE").unwrap() == "release" {
         let mut res = winres::WindowsResource::new();
-        res.set_icon("res/icon.ico")
-            .set_language(winapi::um::winnt::MAKELANGID(
+        res.set_language(winapi::um::winnt::MAKELANGID(
                 winapi::um::winnt::LANG_ENGLISH,
                 winapi::um::winnt::SUBLANG_ENGLISH_US,
             ))
@@ -90,8 +89,19 @@ fn install_android_deps() {
     println!("cargo:rustc-link-lib=OpenSLES");
 }
 
+/// The commit this is built from, or "uncommitted". Only `mestra-build-commit` says a commit: Mestra's build script puts it in
+/// the archive it makes of that commit. It is in no checkout, where files can differ from the commit, and in no published source archive.
+fn stamp_commit() {
+    println!("cargo:rerun-if-changed=mestra-build-commit");
+    let in_checkout = std::path::Path::new("../.git").exists();
+    let stamp = std::fs::read_to_string("mestra-build-commit").unwrap_or_default();
+    let stamp = if in_checkout || stamp.trim().is_empty() { "uncommitted" } else { stamp.trim() };
+    println!("cargo:rustc-env=MESTRA_BUILD_COMMIT={stamp}");
+}
+
 fn main() {
     hbb_common::gen_version();
+    stamp_commit();
     install_android_deps();
     #[cfg(all(windows, feature = "inline"))]
     build_manifest();

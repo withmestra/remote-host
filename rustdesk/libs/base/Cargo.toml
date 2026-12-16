@@ -3,6 +3,7 @@ name = "base"
 version = "0.1.0"
 authors = ["rustdesk <info@rustdesk.com>"]
 edition = "2018"
+license = "AGPL-3.0-only"
 
 # Code that only RustDesk itself uses. `hbb_common` stays the crate shared with
 # the server, so anything the server never touches belongs here instead.

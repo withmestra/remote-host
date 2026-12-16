@@ -85,6 +85,7 @@ pub struct WsFramedStream {
     addr: SocketAddr,
     encrypt: Option<Encrypt>,
     send_timeout: u64,
+    give_up: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl WsFramedStream {
@@ -313,6 +314,7 @@ impl WsFramedStream {
             addr,
             encrypt: None,
             send_timeout: ms_timeout,
+            give_up: None,
         };
 
         Ok(ws)
@@ -386,16 +388,33 @@ impl WsFramedStream {
 
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
         let msg = WsMessage::Binary(bytes);
-        if self.send_timeout > 0 {
-            timeout(
-                Duration::from_millis(self.send_timeout),
-                self.stream.send(msg),
-            )
-            .await??
-        } else {
-            self.stream.send(msg).await?
+        let Self { stream, send_timeout, give_up, .. } = self;
+        let write = async {
+            if *send_timeout > 0 {
+                timeout(Duration::from_millis(*send_timeout), stream.send(msg)).await??
+            } else {
+                stream.send(msg).await?
+            };
+            Ok(())
         };
-        Ok(())
+        let Some(give_up) = give_up else {
+            return write.await;
+        };
+        let told = async {
+            if give_up.wait_for(|x| *x).await.is_err() {
+                std::future::pending::<()>().await // nobody is left to say so
+            }
+        };
+        tokio::select! {
+            biased; // what fits still goes out
+            r = write => r,
+            _ = told => crate::bail!("gave up sending: the connection is to end"),
+        }
+    }
+
+    /// Once `told` turns true, a write that has to wait fails instead, whatever the send timeout.
+    pub fn give_up_when(&mut self, told: tokio::sync::watch::Receiver<bool>) {
+        self.give_up = Some(told);
     }
 
     #[inline]
@@ -521,16 +540,9 @@ pub fn check_ws(endpoint: &str) -> String {
             .unwrap_or_default();
         (format!("{}{}{}", endpoint_host, port, domain_path), true)
     };
-    let protocol = if is_domain {
-        let api_server = Config::get_option("api-server");
-        if api_server.starts_with("https") {
-            "wss"
-        } else {
-            "ws"
-        }
-    } else {
-        "ws"
-    };
+    // Mestra Remote: a named server is always WSS. RustDesk picked it from the `api-server` option, which the signed config pins
+    // to empty, so the host would have dialled plain `ws://` on port 80. The config refuses an IP address as a relay.
+    let protocol = if is_domain { "wss" } else { "ws" };
     format!("{}://{}", protocol, address)
 }
 
@@ -593,6 +605,7 @@ mod tests {
             addr,
             encrypt: None,
             send_timeout: 0,
+            give_up: None,
         }
     }
 
@@ -623,6 +636,50 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// The peer never reads, so the writes fill the socket and one blocks, without a send timeout. Only being told ends it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_a_blocked_write_is_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = ws_from_tcp(TcpStream::connect(addr).await.unwrap(), addr).await;
+        let _peer = listener.accept().await.unwrap();
+        let (tell, told) = tokio::sync::watch::channel(false);
+        client.give_up_when(told);
+        let block = Bytes::from(vec![0u8; 1 << 20]);
+        // Fill it: a write that is still pending after a turn of the loop in which nothing else can happen is blocked.
+        let mut filled = false;
+        for _ in 0..64 {
+            let write = client.send_bytes(block.clone());
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                r = &mut write => r.unwrap(),
+                _ = async { for _ in 0..1000 { tokio::task::yield_now().await } } => {
+                    tell.send(true).unwrap();
+                    assert!(write.await.is_err());
+                    filled = true;
+                    break;
+                }
+            }
+        }
+        assert!(filled, "no write blocked");
+        assert!(client.send_bytes(block).await.is_err(), "nor does the next one wait");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_what_fits_is_sent_after_being_told() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = ws_from_tcp(TcpStream::connect(addr).await.unwrap(), addr).await;
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut peer = WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
+        let (tell, told) = tokio::sync::watch::channel(false);
+        client.give_up_when(told);
+        tell.send(true).unwrap();
+        client.send_bytes(Bytes::from_static(b"why")).await.unwrap();
+        assert_eq!(peer.next().await.unwrap().unwrap(), WsMessage::Binary(Bytes::from_static(b"why")));
+    }
+
     #[test]
     fn test_check_ws() {
         let options = Config::get_options();
@@ -636,9 +693,9 @@ mod tests {
         assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
         assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
         assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
-        assert_eq!(check_ws("rustdesk.com:21115"), "ws://rustdesk.com/ws/id");
-        assert_eq!(check_ws("rustdesk.com:21116"), "ws://rustdesk.com/ws/id");
-        assert_eq!(check_ws("rustdesk.com:21117"), "ws://rustdesk.com/ws/relay");
+        assert_eq!(check_ws("rustdesk.com:21115"), "wss://rustdesk.com/ws/id");
+        assert_eq!(check_ws("rustdesk.com:21116"), "wss://rustdesk.com/ws/id");
+        assert_eq!(check_ws("rustdesk.com:21117"), "wss://rustdesk.com/ws/relay");
         // set relay-server without port
         Config::set_option("relay-server".to_string(), "127.0.0.1".to_string());
         Config::set_option(
@@ -782,14 +839,25 @@ mod tests {
         assert_eq!(check_ws("example.com:21116"), "wss://example.com/ws/id");
         assert_eq!(check_ws("example.com:21117"), "wss://example.com/ws/relay");
         assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        // with no rendezvous server set, the public fallback is not one of ours
-        Config::set_option("custom-rendezvous-server".to_string(), "".to_string());
-        let fallback = Config::get_rendezvous_server();
-        let (fallback_host, _) = split_host_port(&fallback).unwrap();
-        assert_eq!(
-            check_ws(&fallback),
-            format!("wss://{}/ws/id", fallback_host)
+        // Mestra Remote: exactly what `HostConfig::locked_options` pins for `relay=relay.example.com:443`
+        Config::set_option(
+            "custom-rendezvous-server".to_string(),
+            "relay.example.com".to_string(),
         );
+        Config::set_option("relay-server".to_string(), "relay.example.com".to_string());
+        Config::set_option("api-server".to_string(), "".to_string());
+        Config::set_option(keys::OPTION_WEBSOCKET_PORT.to_string(), "443".to_string());
+        assert_eq!(
+            check_ws("relay.example.com:21116"),
+            "wss://relay.example.com:443/ws/id"
+        );
+        assert_eq!(
+            check_ws("relay.example.com:21117"),
+            "wss://relay.example.com:443/ws/relay"
+        );
+        // Mestra Remote: with no rendezvous server set there is no public fallback to dial
+        Config::set_option("custom-rendezvous-server".to_string(), "".to_string());
+        assert!(Config::get_rendezvous_servers().is_empty());
         Config::set_options(options);
     }
     // A server-to-client frame is unmasked, so it can be put on the wire by hand: the header alone,

@@ -678,7 +678,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         // The new state
         current_state: ServiceState::Running,
         // Accept stop events when running
-        controls_accepted: ServiceControlAccept::STOP,
+        // Preshutdown: so that the host is told to end when Windows restarts, and that does not pass for a crash.
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
         // Used to report an error when starting or stopping only, otherwise must be zero
         exit_code: ServiceExitCode::Win32(0),
         // Only used for pending states, otherwise must be zero
@@ -704,6 +705,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         if !sids.contains(&session_id) || !is_share_rdp() {
             let current_active_session = unsafe { get_current_session(share_rdp()) };
             if session_id != current_active_session {
+                // Signing out ends the host with its session.
+                note_host_end(h_process);
                 session_id = current_active_session;
                 // https://github.com/rustdesk/rustdesk/discussions/10039
                 let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
@@ -779,6 +782,9 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                             && exit_code != STILL_ACTIVE
                             && CloseHandle(h_process) == TRUE)
                     {
+                        if !h_process.is_null() {
+                            scrap::h264::host_ended(&crate::mestra::state_dir(), exit_code);
+                        }
                         match launch_server(session_id, !close_sent).await {
                             Ok(ptr) => {
                                 h_process = ptr;
@@ -794,6 +800,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     }
 
     if !h_process.is_null() {
+        // When Windows restarts, the session and the host in it go first.
+        note_host_end(h_process);
         send_close_async("").await.ok();
         unsafe { CloseHandle(h_process) };
     }
@@ -809,6 +817,17 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     })?;
 
     Ok(())
+}
+
+/// If the host has ended, tells its crash history how.
+fn note_host_end(h_process: HANDLE) {
+    let mut exit_code: DWORD = 0;
+    if !h_process.is_null()
+        && unsafe { GetExitCodeProcess(h_process, &mut exit_code) } == TRUE
+        && exit_code != STILL_ACTIVE
+    {
+        scrap::h264::host_ended(&crate::mestra::state_dir(), exit_code);
+    }
 }
 
 async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDLE> {
@@ -846,6 +865,24 @@ pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HAN
 
 pub fn run_as_user(arg: Vec<&str>) -> ResultType<Option<std::process::Child>> {
     run_exe_in_cur_session(std::env::current_exe()?.to_str().unwrap_or(""), arg, false)
+}
+
+/// Mestra Remote: the token of the user signed in to our own session. On a kiosk with its own shell there is no explorer.exe;
+/// `GetSessionUserTokenWin` then takes the user from sihost.exe. An error when nobody is signed in.
+pub fn session_user_token() -> ResultType<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    let Some(session_id) = get_current_process_session_id() else {
+        bail!("no session id");
+    };
+    let mut token: HANDLE = std::ptr::null_mut();
+    let mut token_pid = 0;
+    // SAFETY: both outlive the call; a token it gives is a handle nobody else owns.
+    unsafe {
+        if GetSessionUserTokenWin(&mut token, session_id, TRUE, &mut token_pid) == FALSE || token.is_null() {
+            bail!("session {session_id}, token from pid {token_pid}: {}", io::Error::last_os_error());
+        }
+        Ok(std::os::windows::io::OwnedHandle::from_raw_handle(token as _))
+    }
 }
 
 pub fn run_exe_direct(
@@ -2030,8 +2067,14 @@ pub fn add_recent_document(path: &str) {
 }
 
 pub fn is_installed() -> bool {
-    let (_, _, _, exe) = get_install_info();
-    std::fs::metadata(exe).is_ok()
+    // Mestra Remote: installed means "running from where the Mestra installer puts us"
+    // (`%ProgramFiles%\Mestra\Remote\mestra-remote.exe`, deploy/install-mestra-remote.ps1). RustDesk's own check looks for its
+    // installer's directory and Uninstall key, which we never create.
+    let (Ok(cur), Some(pf)) = (std::env::current_exe(), std::env::var_os("ProgramFiles")) else {
+        return false;
+    };
+    let want = std::path::Path::new(&pf).join("Mestra").join("Remote").join("mestra-remote.exe");
+    cur.to_string_lossy().eq_ignore_ascii_case(&want.to_string_lossy())
 }
 
 pub fn get_reg(name: &str) -> String {
@@ -2072,8 +2115,8 @@ fn get_public_base_dir() -> PathBuf {
 #[inline]
 pub fn get_custom_client_staging_dir() -> PathBuf {
     get_public_base_dir()
-        .join("RustDesk")
-        .join("RustDeskCustomClientStaging")
+        .join("MestraRemote")
+        .join("MestraRemoteCustomClientStaging")
 }
 
 /// Removes the custom client staging directory.
@@ -2207,6 +2250,10 @@ pub fn prepare_custom_client_update() -> ResultType<bool> {
 }
 
 pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
+    // Mestra Remote: settings never come from the exe name or the environment.
+    if true {
+        bail!("settings from the exe name are not available");
+    }
     let mut exe = std::env::current_exe()?.to_str().unwrap_or("").to_owned();
     // if defined portable appname entry, replace original executable name with it.
     if let Ok(portable_exe) = std::env::var(PORTABLE_APPNAME_RUNTIME_ENV_KEY) {
@@ -2506,11 +2553,10 @@ pub fn elevate(arg: &str) -> ResultType<bool> {
 }
 
 pub fn run_as_system(arg: &str) -> ResultType<()> {
-    let exe = std::env::current_exe()?.to_string_lossy().to_string();
-    if impersonate_system::run_as_system(&exe, arg).is_err() {
-        bail!(format!("Failed to run {} as system", exe));
-    }
-    Ok(())
+    // Mestra Remote: the `impersonate-system` crate has no licence and is gone. The service is created by the Mestra
+    // installer (`deploy/install-mestra-remote.ps1`), which already runs as SYSTEM.
+    let _ = arg;
+    bail!("run as system is not available in Mestra Remote")
 }
 
 pub fn elevate_or_run_as_system(is_setup: bool, is_elevate: bool, is_run_as_system: bool) {
@@ -4060,7 +4106,7 @@ pub fn handle_service_control() -> Option<std::process::ExitCode> {
         std::process::ExitCode::SUCCESS
     } else {
         eprintln!(
-            "RustDesk service control failed: {}",
+            "Mestra Remote service control failed: {}",
             std::io::Error::from_raw_os_error(error as i32)
         );
         std::process::ExitCode::FAILURE
@@ -4240,7 +4286,7 @@ pub fn message_box(text: &str) {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
-    let caption = "RustDesk Output"
+    let caption = "Mestra Remote Output"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
@@ -4625,7 +4671,7 @@ pub mod reg_display_settings {
         fn registry_recovery_rejects_external_targets_before_access() {
             for force in [false, true] {
                 let recovery = RegRecovery {
-                    path: format!("SOFTWARE\\RustDesk\\{}", uuid::Uuid::new_v4()),
+                    path: format!("SOFTWARE\\MestraRemote\\{}", uuid::Uuid::new_v4()),
                     key: "Recent".to_owned(),
                     old: (vec![0x22; 4], RegType::REG_DWORD as isize),
                     new: (vec![0x11; 4], RegType::REG_DWORD as isize),

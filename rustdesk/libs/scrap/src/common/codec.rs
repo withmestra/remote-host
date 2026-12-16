@@ -14,6 +14,7 @@ use crate::vram::*;
 use crate::{
     aom::{self, AomDecoder, AomEncoder, AomEncoderConfig},
     common::GoogleImage,
+    h264::{self, H264Config, H264Encoder},
     vpxcodec::{self, VpxDecoder, VpxDecoderConfig, VpxEncoder, VpxEncoderConfig, VpxVideoCodecId},
     CodecFormat, EncodeInput, EncodeYuvFormat, ImageRgb, ImageTexture,
 };
@@ -22,12 +23,6 @@ use base::message_proto::{
     supported_decoding::PreferCodec, video_frame, Chroma, CodecAbility, EncodedVideoFrames,
     SupportedDecoding, SupportedEncoding, VideoFrame,
 };
-#[cfg(any(
-    feature = "hwcodec",
-    feature = "mediacodec",
-    feature = "vram",
-    target_os = "windows"
-))]
 use hbb_common::config::option2bool;
 use hbb_common::{
     anyhow::anyhow,
@@ -51,6 +46,7 @@ pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
 pub enum EncoderCfg {
     VPX(VpxEncoderConfig),
     AOM(AomEncoderConfig),
+    H264(H264Config),
     #[cfg(feature = "hwcodec")]
     HWRAM(HwRamEncoderConfig),
     #[cfg(feature = "vram")]
@@ -80,6 +76,11 @@ pub trait EncoderApi {
     fn is_hardware(&self) -> bool;
 
     fn disable(&self);
+
+    /// The next frame becomes a key frame, without a new encoder. False if this encoder cannot.
+    fn request_keyframe(&mut self) -> bool {
+        false
+    }
 }
 
 pub struct Encoder {
@@ -139,6 +140,9 @@ impl Encoder {
             }),
             EncoderCfg::AOM(_) => Ok(Encoder {
                 codec: Box::new(AomEncoder::new(config, i444)?),
+            }),
+            EncoderCfg::H264(_) => Ok(Encoder {
+                codec: Box::new(H264Encoder::new(config, i444)?),
             }),
 
             #[cfg(feature = "hwcodec")]
@@ -229,6 +233,9 @@ impl Encoder {
                 h265hw_encoding =
                     HwRamEncoder::try_get(CodecFormat::H265).map_or(None, |c| Some(c.name));
             }
+        }
+        if h264hw_encoding.is_none() && _all_support_h264_decoding && h264::usable() {
+            h264hw_encoding = Some("media foundation".to_owned());
         }
         let h264_useable =
             _all_support_h264_decoding && (h264vram_encoding || h264hw_encoding.is_some());
@@ -341,6 +348,7 @@ impl Encoder {
             .into(),
             ..Default::default()
         };
+        encoding.h264 |= h264::usable();
         #[cfg(feature = "hwcodec")]
         if enable_hwcodec_option() {
             encoding.h264 |= HwRamEncoder::try_get(CodecFormat::H264).is_some();
@@ -365,6 +373,7 @@ impl Encoder {
                 VpxVideoCodecId::VP9 => CodecFormat::VP9,
             },
             EncoderCfg::AOM(_) => CodecFormat::AV1,
+            EncoderCfg::H264(_) => CodecFormat::H264,
             #[cfg(feature = "hwcodec")]
             EncoderCfg::HWRAM(hw) => {
                 let name = hw.name.to_lowercase();
@@ -411,6 +420,7 @@ impl Encoder {
                 VpxVideoCodecId::VP9 => decodings.iter().all(|d| d.1.i444.vp9),
             },
             EncoderCfg::AOM(_) => decodings.iter().all(|d| d.1.i444.av1),
+            EncoderCfg::H264(_) => false,
             #[cfg(feature = "hwcodec")]
             EncoderCfg::HWRAM(_) => false,
             #[cfg(feature = "vram")]
@@ -847,7 +857,6 @@ impl Decoder {
     }
 }
 
-#[cfg(any(feature = "hwcodec", feature = "mediacodec"))]
 pub fn enable_hwcodec_option() -> bool {
     use base::config::keys::OPTION_ENABLE_HWCODEC;
 

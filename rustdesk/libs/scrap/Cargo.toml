@@ -23,8 +23,6 @@ wayland = ["gstreamer", "gstreamer-app", "gstreamer-video", "dbus", "tracing", "
 drm = ["wayland", "base/wayland_probe"]
 mediacodec = ["ndk"]
 linux-pkg-config = ["dep:pkg-config"]
-hwcodec = ["dep:hwcodec"]
-vram = ["hwcodec/vram"]
 
 [dependencies]
 cfg-if = "1.0"
@@ -32,7 +30,7 @@ num_cpus = "1.15"
 lazy_static = "1.4"
 hbb_common = { path = "../hbb_common" }
 base = { path = "../base" }
-webm = { git = "https://github.com/rustdesk-org/rust-webm" }
+mestra-h264 = { path = "../../../mestra-h264" }
 serde = {version="1.0", features=["derive"]}
 
 [dependencies.winapi]
@@ -70,10 +68,6 @@ gstreamer = { version = "0.16", optional = true }
 gstreamer-app = { version = "0.16", features = ["v1_10"], optional = true }
 gstreamer-video = { version = "0.16", optional = true }
 zbus = { version = "3.15", optional = true }
-
-[dependencies.hwcodec]
-git = "https://github.com/rustdesk-org/hwcodec"
-optional = true
 
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 nokhwa = { git = "https://github.com/rustdesk-org/nokhwa.git", branch = "fix_from_raw_parts", features = ["input-native"] }

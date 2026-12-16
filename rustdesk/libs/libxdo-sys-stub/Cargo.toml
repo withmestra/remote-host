@@ -4,6 +4,7 @@ version = "0.11.0"
 edition = "2021"
 publish = false
 description = "Dynamic loading wrapper for libxdo-sys that doesn't require libxdo at compile/link time"
+license = "AGPL-3.0-only"
 
 [dependencies]
 hbb_common = { path = "../hbb_common" }

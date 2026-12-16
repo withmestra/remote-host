@@ -945,6 +945,7 @@ pub fn fix_key_down_timeout_loop() {
     });
     if let Err(err) = ctrlc::set_handler(move || {
         fix_key_down_timeout_at_exit();
+        scrap::h264::stopping(); // signing out and shutting down come this way too
         std::process::exit(0); // will call atexit on posix, but not on Windows
     }) {
         log::error!("Failed to set Ctrl-C handler: {}", err);
@@ -1537,6 +1538,12 @@ fn handle_scale(scale: i32) {
 }
 
 pub async fn lock_screen() {
+    // A test must not lock the computer it runs on.
+    #[cfg(test)]
+    if true {
+        crate::mestra::ending_test::LOCKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
     cfg_if::cfg_if! {
     if #[cfg(target_os = "linux")] {
         // xdg_screensaver lock not work on Linux from our service somehow
@@ -2138,9 +2145,8 @@ fn is_function_key(ck: &EnumOrUnknown<ControlKey>) -> bool {
         });
         res = true;
     } else if ck.value() == ControlKey::LockScreen.value() {
-        std::thread::spawn(|| {
-            lock_screen_2();
-        });
+        // A locked kiosk needs somebody to sign in at the screen. Still a key that has been dealt with, so it isn't typed.
+        log::info!("mestra remote: the viewer's lock-screen key is refused");
         res = true;
     }
     return res;
@@ -2546,11 +2552,6 @@ pub fn handle_key_(evt: &KeyEvent) {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn lock_screen_2() {
-    lock_screen().await;
-}
-
 #[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 async fn send_sas() -> ResultType<()> {
@@ -2728,6 +2729,33 @@ lazy_static::lazy_static! {
         (ControlKey::Insert, true),
         (ControlKey::Delete, true),
     ].iter().map(|(a, b)| (a.value(), b.clone())).collect();
+}
+
+#[cfg(test)]
+mod lock_key_tests {
+    use super::*;
+
+    #[test]
+    fn the_viewers_lock_key_does_not_lock_the_pc_and_is_not_typed() {
+        let locks = || crate::mestra::ending_test::LOCKS.load(Ordering::SeqCst);
+        let key = EnumOrUnknown::new(ControlKey::LockScreen);
+        assert!(is_function_key(&key));
+        for down in [true, false] {
+            let mut evt = KeyEvent::new();
+            evt.mode = KeyboardMode::Legacy.into();
+            evt.set_control_key(ControlKey::LockScreen);
+            evt.down = down;
+            handle_key_(&evt);
+            evt.down = false;
+            evt.press = true;
+            handle_key_(&evt);
+        }
+        // The lock ran on a thread of its own.
+        for _ in 0..50 {
+            assert_eq!(locks(), 0, "the PC was locked");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
 
 #[cfg(test)]

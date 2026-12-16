@@ -933,6 +933,9 @@ async fn handle(data: Data, stream: &mut Connection) {
                     // in case below exit failed
                     crate::platform::quit_gui();
                 }
+                if is_server() {
+                    scrap::h264::stopping();
+                }
                 std::process::exit(-1); // to make sure --server luauchagent process can restart because SuccessfulExit used
             }
         }
@@ -953,16 +956,8 @@ async fn handle(data: Data, stream: &mut Connection) {
             None => {
                 allow_err!(stream.send(&Data::Socks(Config::get_socks())).await);
             }
-            Some(data) => {
-                let _nat = CheckTestNatType::new();
-                if data.proxy.is_empty() {
-                    Config::set_socks(None);
-                } else {
-                    Config::set_socks(Some(data));
-                }
-                RendezvousMediator::restart();
-                log::info!("socks updated");
-            }
+            // Mestra Remote: no settings over IPC, as below. A proxy set by a program of the screen's user could cut the host off.
+            Some(_) => log::warn!("a proxy setting over IPC was refused"),
         },
         Data::SocksWs(s) => match s {
             None => {
@@ -987,191 +982,19 @@ async fn handle(data: Data, stream: &mut Connection) {
                 .count();
             allow_err!(stream.send(&Data::VideoConnCount(Some(n))).await);
         }
-        Data::Config((name, value)) => match value {
-            None => {
-                let value;
-                if name == "id" {
-                    value = Some(Config::get_id());
-                } else if name == "temporary-password" {
-                    value = Some(password::temporary_password());
-                } else if name == "permanent-password-storage-and-salt" {
-                    let (storage, salt) = Config::get_local_permanent_password_storage_and_salt();
-                    value = Some(storage + "\n" + &salt);
-                } else if name == "permanent-password-set" {
-                    value = Some(if Config::has_permanent_password() {
-                        "Y".to_owned()
-                    } else {
-                        "N".to_owned()
-                    });
-                } else if name == "permanent-password-is-preset" {
-                    value = Some(if Config::is_using_preset_password() {
-                        "Y".to_owned()
-                    } else {
-                        "N".to_owned()
-                    });
-                } else if name == "salt" {
-                    value = Some(Config::get_salt());
-                } else if name == "rendezvous_server" {
-                    value = Some(format!(
-                        "{},{}",
-                        Config::get_rendezvous_server(),
-                        Config::get_rendezvous_servers().join(",")
-                    ));
-                } else if name == "rendezvous_servers" {
-                    value = Some(Config::get_rendezvous_servers().join(","));
-                } else if name == "fingerprint" {
-                    value = if Config::get_key_confirmed() {
-                        Some(crate::common::pk_to_fingerprint(Config::get_key_pair().1))
-                    } else {
-                        None
-                    };
-                } else if name == "hide_cm" {
-                    value = if crate::hbbs_http::sync::is_pro() || crate::common::is_custom_client()
-                    {
-                        Some(hbb_common::password_security::hide_cm().to_string())
-                    } else {
-                        None
-                    };
-                } else if name == "voice-call-input" {
-                    value = crate::audio_service::get_voice_call_input_device();
-                } else if name == "unlock-pin" {
-                    value = Some(Config::get_unlock_pin());
-                } else {
-                    value = None;
-                }
-                allow_err!(stream.send(&Data::Config((name, value))).await);
-            }
-            Some(value) => {
-                let mut updated = true;
-                if name == "id" {
-                    // An empty id would wipe the local id and unconfirm the key (cf. #15626).
-                    if value.is_empty() {
-                        log::warn!("Ignoring empty id write over IPC");
-                        updated = false;
-                    } else {
-                        Config::set_key_confirmed(false);
-                        Config::set_id(&value);
-                    }
-                } else if name == "temporary-password" {
-                    password::update_temporary_password();
-                } else if name == "permanent-password" {
-                    if Config::is_disable_change_permanent_password() {
-                        log::warn!("Changing permanent password is disabled");
-                        updated = false;
-                    } else {
-                        let affected = crate::trusted_devices::config::changes_password(&value);
-                        updated =
-                            match crate::trusted_devices::config::update_auth(affected, move || {
-                                crate::trusted_devices::config::set_password(&value)
-                            })
-                            .await
-                            {
-                                Ok(updated) => updated,
-                                Err(error) => {
-                                    log::error!("Password change rejected: {error}");
-                                    false
-                                }
-                            };
-                    }
-                    // Explicitly ACK/NACK permanent-password writes. This allows UIs/FFI to
-                    // distinguish "accepted by daemon" vs "IPC send succeeded" without
-                    // reading back any secret.
-                    let ack = if updated { "Y" } else { "N" }.to_owned();
-                    allow_err!(stream.send(&Data::Config((name.clone(), Some(ack)))).await);
-                } else if name == "salt" {
-                    let affected =
-                        Config::get_local_permanent_password_storage_and_salt().1 != value;
-                    if let Err(error) =
-                        crate::trusted_devices::config::update_auth(affected, move || {
-                            crate::trusted_devices::config::set_salt(&value)
-                        })
-                        .await
-                    {
-                        allow_err!(
-                            stream
-                                .send(&Data::SecurityConfigError(error.to_string()))
-                                .await
-                        );
-                        return;
-                    }
-                } else if name == "voice-call-input" {
-                    crate::audio_service::set_voice_call_input_device(Some(value), true);
-                } else if name == "unlock-pin" {
-                    Config::set_unlock_pin(&value);
-                } else {
-                    return;
-                }
-                if updated {
-                    log::info!("{} updated", name);
-                }
-            }
-        },
-        Data::Options(value) => match value {
-            None => {
-                let mut v = Config::get_options();
-                remove_preserved_keys(&mut v);
-                allow_err!(stream.send(&Data::Options(Some(v))).await);
-            }
-            Some(value) => {
-                let _chk = CheckIfRestart::new();
-                let _nat = CheckTestNatType::new();
-                if let Some(v) = value.get("privacy-mode-impl-key") {
-                    crate::privacy_mode::switch(v);
-                }
-                #[cfg(all(target_os = "linux", feature = "drm"))]
-                let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
-                if let Err(error) = crate::trusted_devices::config::update_options(value).await {
-                    allow_err!(
-                        stream
-                            .send(&Data::SecurityConfigError(error.to_string()))
-                            .await
-                    );
-                    // Also after a rejected update: the options can be applied by then.
-                    #[cfg(all(target_os = "linux", feature = "drm"))]
-                    if crate::is_server() {
-                        crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on)
-                            .await;
-                    }
-                    return;
-                }
-                allow_err!(stream.send(&Data::Options(None)).await);
-                // Not from a UI that hosts this IPC itself: its copy of the config can be older
-                // than the service's, and the sync sends all of it.
-                #[cfg(all(target_os = "linux", feature = "drm"))]
-                if crate::is_server() {
-                    crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on).await;
-                }
-            }
-        },
+        // Mestra Remote: nothing writes or reads settings over IPC; they come only from the signed host.conf.
+        Data::Config(_) => {}
+
+        // Mestra Remote: nothing writes or reads settings over IPC; they come only from the signed host.conf.
+        Data::Options(_) => {}
+
         Data::NatType(_) => {
             let t = Config::get_nat_type();
             allow_err!(stream.send(&Data::NatType(Some(t))).await);
         }
-        Data::SyncConfig(Some(configs)) => {
-            let (config, config2) = *configs;
-            let _chk = CheckIfRestart::new();
-            if let Err(error) = crate::trusted_devices::config::update(move || {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                {
-                    crate::trusted_devices::config::sync_config(config, config2)
-                }
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                {
-                    crate::trusted_devices::config::set_config(config)
-                        .and_then(|_| crate::trusted_devices::config::set_config2(config2))
-                }
-            })
-            .await
-            {
-                allow_err!(
-                    stream
-                        .send(&Data::SecurityConfigError(error.to_string()))
-                        .await
-                );
-                return;
-            }
-            allow_err!(stream.send(&Data::SyncConfig(None)).await);
-        }
+        // Mestra Remote: nothing writes or reads settings over IPC; they come only from the signed host.conf.
+        Data::SyncConfig(Some(_)) => {}
+
         Data::SyncConfig(None) => {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             let config2 = match crate::trusted_devices::config::update(Config2::get_for_sync).await
@@ -1212,38 +1035,6 @@ async fn handle(data: Data, stream: &mut Connection) {
         Data::Deployed => {
             crate::rendezvous_mediator::NEEDS_DEPLOY.store(false, Ordering::SeqCst);
             crate::rendezvous_mediator::RendezvousMediator::restart();
-        }
-        #[cfg(feature = "flutter")]
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        Data::SwitchSidesRequest(id) => {
-            let uuid = uuid::Uuid::new_v4();
-            crate::server::insert_switch_sides_uuid(id, uuid.clone());
-            crate::hbbs_http::sync::register_switch_grant(uuid.to_string());
-            allow_err!(
-                stream
-                    .send(&Data::SwitchSidesRequest(uuid.to_string()))
-                    .await
-            );
-        }
-        #[cfg(feature = "flutter")]
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        Data::SwitchSidesUuid(uuid, id, action, None) => {
-            let allowed = uuid
-                .parse::<uuid::Uuid>()
-                .map(|uuid| match action {
-                    SwitchSidesUuidAction::Check => {
-                        crate::server::has_pending_switch_sides_uuid(&id, &uuid)
-                    }
-                    SwitchSidesUuidAction::Consume => {
-                        crate::server::claim_pending_switch_sides_uuid(&id, &uuid)
-                    }
-                })
-                .unwrap_or(false);
-            allow_err!(
-                stream
-                    .send(&Data::SwitchSidesUuid(uuid, id, action, Some(allowed)))
-                    .await
-            );
         }
         #[cfg(windows)]
         Data::ControlledSessionCount(_) => {

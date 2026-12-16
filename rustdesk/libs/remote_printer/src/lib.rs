@@ -1,34 +1,15 @@
-#[cfg(target_os = "windows")]
-mod setup;
-#[cfg(target_os = "windows")]
-pub use setup::{
-    is_rd_printer_installed,
-    setup::{install_update_printer, uninstall_printer},
-};
+//! Mestra Remote ships no printer driver. These functions exist so that RustDesk's installer code, which still names them, compiles.
+use std::io;
 
-#[cfg(target_os = "windows")]
-const RD_DRIVER_INF_PATH: &str = "drivers/RustDeskPrinterDriver/RustDeskPrinterDriver.inf";
-
-#[cfg(target_os = "windows")]
-fn get_printer_name(app_name: &str) -> Vec<u16> {
-    format!("{} Printer", app_name)
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
+pub fn is_rd_printer_installed(_app_name: &str) -> Result<bool, io::Error> {
+    Ok(false)
 }
 
-#[cfg(target_os = "windows")]
-fn get_driver_name() -> Vec<u16> {
-    "RustDesk v4 Printer Driver"
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
+pub fn install_update_printer(_app_name: &str) -> Result<(), io::Error> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "printer driver is not part of Mestra Remote",
+    ))
 }
 
-#[cfg(target_os = "windows")]
-fn get_port_name(app_name: &str) -> Vec<u16> {
-    format!("{} Printer", app_name)
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
-}
+pub fn uninstall_printer(_app_name: &str) {}

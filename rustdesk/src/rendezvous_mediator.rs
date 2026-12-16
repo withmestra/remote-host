@@ -302,6 +302,20 @@ pub struct RendezvousMediator {
     host: String,
     host_prefix: String,
     keep_alive: i32,
+    /// Sends on the connection this host registered over, when that is a stream (it is for Mestra Remote: WebSocket).
+    registered: Option<mpsc::UnboundedSender<Message>>,
+}
+
+/// Relay answers waiting for the registered connection. Those still here when it goes are lost; the log says so.
+struct Answers(mpsc::UnboundedReceiver<Message>);
+
+impl Drop for Answers {
+    fn drop(&mut self) {
+        self.0.close(); // from here on `create_relay` opens a connection of its own
+        while self.0.try_recv().is_ok() {
+            log::warn!("the registered connection went before a relay answer was sent: the viewer has to try again");
+        }
+    }
 }
 
 impl RendezvousMediator {
@@ -313,35 +327,44 @@ impl RendezvousMediator {
     }
 
     pub async fn start_all() {
+        // Mestra Remote: the host registers with its relay only after a valid signed config has been loaded and pinned
+        // (`mestra::init`); otherwise it stays silent, never falling back to any other server.
+        if !crate::mestra::is_ready() {
+            log::error!("mestra remote: no valid signed config; not registering: {}", crate::mestra::init_note());
+            loop {
+                sleep(60.).await;
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Control channel from the Player (End, End all, kill switch, clock) and the on-screen notice.
+            log::info!("mestra remote: {}", crate::mestra::init_note());
+            crate::mestra::set_notice_sink(Box::new(crate::mestra::notice_win::sink()));
+            // No control channel, no service: a session nobody can end must not start. Another process holding the pipe's name is
+            // the usual cause, so keep trying.
+            while let Err(e) = crate::mestra::pipe::spawn() {
+                log::error!("mestra remote: control pipe not available, not registering: {e}");
+                sleep(5.).await;
+            }
+            crate::mestra::watch_sessions();
+            std::thread::spawn(|| {
+                if let Err(e) = crate::mestra::publish_host_key() {
+                    log::error!("mestra remote: public key not written: {e}");
+                }
+            });
+        }
         crate::test_nat_type();
         if config::is_outgoing_only() {
             loop {
                 sleep(1.).await;
             }
         }
-        crate::hbbs_http::sync::start();
-        #[cfg(target_os = "windows")]
-        if crate::platform::is_installed() && crate::is_server() {
-            crate::updater::start_auto_update();
-        }
         check_zombie();
         let server = new_server();
         if config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();
         }
-        let server_cloned = server.clone();
-        tokio::spawn(async move {
-            direct_server(server_cloned).await;
-        });
-        #[cfg(target_os = "android")]
-        let start_lan_listening = true;
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let start_lan_listening = crate::platform::is_installed();
-        if start_lan_listening {
-            std::thread::spawn(move || {
-                allow_err!(super::lan::start_listening());
-            });
-        }
+        // Mestra Remote: no direct (LAN/IP) server and no LAN discovery; the only way in is the relay.
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
         loop {
@@ -421,6 +444,7 @@ impl RendezvousMediator {
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            registered: None,
         };
 
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
@@ -640,11 +664,14 @@ impl RendezvousMediator {
         let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
         crate::secure_tcp(&mut conn, &key).await?;
+        let (registered, to_send) = mpsc::unbounded_channel::<Message>();
+        let mut to_send = Answers(to_send);
         let mut rz = Self {
             addr: conn.local_addr().into_target_addr()?,
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            registered: Some(registered),
         };
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
@@ -672,6 +699,10 @@ impl RendezvousMediator {
                     let msg = Message::parse_from_bytes(&bytes)?;
                     rz.handle_resp(msg.union, Sink::Stream(&mut conn), &server, &mut update_latency).await?
                 }
+                Some(msg) = to_send.0.recv() => if let Err(e) = conn.send(&msg).await {
+                    log::warn!("a relay answer was not sent, the viewer has to try again: {e}");
+                    return Err(e);
+                },
                 _ = timer.tick() => {
                     if SHOULD_EXIT.load(Ordering::SeqCst) {
                         break;
@@ -758,28 +789,11 @@ impl RendezvousMediator {
             secure,
         );
 
-        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
-        // A relay response carrying an answer carries this machine's ICE candidates with it, so
-        // that half goes out only on an encrypted channel. A server that does not complete the
-        // exchange loses the answer, not the relay: the response goes without it, on a fresh
-        // socket since the failed exchange may have consumed a message on this one, and the
-        // controller falls back to its other transports.
-        let mut webrtc_sdp_answer = webrtc_sdp_answer;
-        if !webrtc_sdp_answer.is_empty() {
-            let key = crate::get_key(true).await;
-            if let Err(err) = crate::secure_tcp_required(&mut socket, &key).await {
-                log::warn!("relaying without the WebRTC answer, it cannot be encrypted: {err}");
-                webrtc_sdp_answer = String::new();
-                socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
-            }
-        }
-
         let mut msg_out = Message::new();
         let mut rr = RelayResponse {
             socket_addr: socket_addr.into(),
             version: crate::VERSION.to_owned(),
             socket_addr_v6,
-            webrtc_sdp_answer,
             ..Default::default()
         };
         if initiate {
@@ -787,8 +801,33 @@ impl RendezvousMediator {
             rr.relay_server = relay_server.clone();
             rr.set_id(Config::get_id());
         }
-        msg_out.set_relay_response(rr);
-        socket.send(&msg_out).await?;
+        // Mestra Remote: the server already has a connection to this host, so the answer goes out on it at once. A new one costs a
+        // TCP, a TLS and a WebSocket round trip before the viewer hears anything.
+        let on_registered = webrtc_sdp_answer.is_empty()
+            && self.registered.as_ref().is_some_and(|tx| {
+                msg_out.set_relay_response(rr.clone());
+                tx.send(msg_out.clone()).is_ok()
+            });
+        if !on_registered {
+            let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+            // A relay response carrying an answer carries this machine's ICE candidates with it, so
+            // that half goes out only on an encrypted channel. A server that does not complete the
+            // exchange loses the answer, not the relay: the response goes without it, on a fresh
+            // socket since the failed exchange may have consumed a message on this one, and the
+            // controller falls back to its other transports.
+            let mut webrtc_sdp_answer = webrtc_sdp_answer;
+            if !webrtc_sdp_answer.is_empty() {
+                let key = crate::get_key(true).await;
+                if let Err(err) = crate::secure_tcp_required(&mut socket, &key).await {
+                    log::warn!("relaying without the WebRTC answer, it cannot be encrypted: {err}");
+                    webrtc_sdp_answer = String::new();
+                    socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+                }
+            }
+            rr.webrtc_sdp_answer = webrtc_sdp_answer;
+            msg_out.set_relay_response(rr);
+            socket.send(&msg_out).await?;
+        }
         crate::create_relay_connection(
             server,
             relay_server,
@@ -1842,6 +1881,7 @@ mod tests {
             host: host.to_string(),
             host_prefix: String::new(),
             keep_alive: 0,
+            registered: None,
         };
         let msg_punch = PunchHoleSent {
             webrtc_sdp_answer: "answer".to_owned(),
@@ -1908,6 +1948,7 @@ mod tests {
             host: host.to_string(),
             host_prefix: String::new(),
             keep_alive: 0,
+            registered: None,
         };
         let now = Instant::now();
         super::remember_reported_relay("reported-relay.example", now);

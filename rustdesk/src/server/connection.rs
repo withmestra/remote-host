@@ -202,16 +202,6 @@ lazy_static::lazy_static! {
     static ref WAKELOCK_KEEP_AWAKE_OPTION: Arc::<Mutex<Option<bool>>> = Default::default();
 }
 
-#[cfg(feature = "flutter")]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const SWITCH_SIDES_UUID_TTL: Duration = Duration::from_secs(10);
-
-#[cfg(feature = "flutter")]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-lazy_static::lazy_static! {
-    static ref SWITCH_SIDES_UUID: Arc::<Mutex<HashMap<String, (Instant, uuid::Uuid)>>> = Default::default();
-    static ref PENDING_SWITCH_SIDES_UUID: Arc::<Mutex<HashMap<String, (Instant, uuid::Uuid, bool)>>> = Default::default();
-}
 
 #[cfg(target_os = "windows")]
 const TERMINAL_OS_LOGIN_FAILED_MSG: &str = "Incorrect username or password.";
@@ -417,9 +407,12 @@ pub struct Connection<'a> {
         hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
     )>,
     control_permissions: Option<ControlPermissions>,
+    /// Mestra session id of the admitting ticket, set once admitted.
+    mestra_session: Option<[u8; 16]>,
+    /// This connection put a notice up (and only then takes one down).
+    mestra_notice: bool,
     last_test_delay: Option<Instant>,
     network_delay: u32,
-    lock_after_session_end: bool,
     show_remote_cursor: bool,
     // by peer
     ip: String,
@@ -586,13 +579,12 @@ impl Connection<'_> {
         unauthorized: UnauthorizedID,
     ) -> (Option<Duration>, Option<UnauthorizedID>) {
         let super::ConnectionMeta {
-            control_permissions,
+            control_permissions: _,
             controlled_context,
             is_kcp,
         } = meta;
-        // Android is not supported yet, so we always set control_permissions to None.
-        #[cfg(target_os = "android")]
-        let control_permissions = None;
+        // Mestra Remote: permissions come only from the admitting ticket (`mestra_admit`), never from hbbs.
+        let control_permissions: Option<ControlPermissions> = None;
         let _raii_id = raii::ConnectionID::new(id);
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
@@ -610,7 +602,7 @@ impl Connection<'_> {
         let (tx_video, mut rx_video) = mpsc::unbounded_channel::<(Instant, Arc<Message>)>();
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
-        let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+        let mut hbbs_rx = crate::mestra::signal::signal_receiver();
         let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             Self::post_seq_loop(rx_post_seq).await;
@@ -657,9 +649,10 @@ impl Connection<'_> {
             #[cfg(windows)]
             privacy_preparation: None,
             control_permissions,
+            mestra_session: None,
+            mestra_notice: false,
             last_test_delay: None,
             network_delay: 0,
-            lock_after_session_end: false,
             show_remote_cursor: false,
             follow_remote_cursor: false,
             follow_remote_window: false,
@@ -765,6 +758,7 @@ impl Connection<'_> {
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
+        conn.stream.give_up_when(crate::mestra::ending::of(id));
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
@@ -811,15 +805,7 @@ impl Connection<'_> {
                 Some(data) = rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
-                            conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
-                            conn.trusted_device = None;
-                            conn.require_2fa.take();
-                            if !conn.send_logon_response_and_keep_alive().await {
-                                break;
-                            }
-                            if conn.port_forward_socket.is_some() {
-                                break;
-                            }
+                            // Removed in Mestra Remote: not reachable by a ticketed session.
                         }
                         ipc::Data::Close => {
                             conn.chat_unanswered = false; // seen
@@ -859,125 +845,8 @@ impl Connection<'_> {
                             conn.send(msg_out).await;
                             conn.chat_unanswered = false;
                         }
-                        ipc::Data::SwitchPermission{name, enabled} => {
-                            log::info!("Change permission {} -> {}", name, enabled);
-                            // Android broadcasts these to every connection; only remote sessions use them.
-                            if (&name == "keyboard" || &name == "clipboard") && !conn.is_remote() {
-                                continue;
-                            }
-                            if &name == "keyboard" {
-                                conn.keyboard = enabled;
-                                conn.send_permission(Permission::Keyboard, enabled).await;
-                                // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
-                                if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
-                                    s.write().unwrap().subscribe(
-                                        super::clipboard_service::NAME,
-                                        conn.inner.clone(), conn.can_sub_clipboard_service());
-                                    #[cfg(feature = "unix-file-copy-paste")]
-                                    s.write().unwrap().subscribe(
-                                        super::clipboard_service::FILE_NAME,
-                                        conn.inner.clone(),
-                                        conn.can_sub_file_clipboard_service(),
-                                    );
-                                    s.write().unwrap().subscribe(
-                                        NAME_CURSOR,
-                                        conn.inner.clone(), enabled || conn.show_remote_cursor);
-                                }
-                            } else if &name == "clipboard" {
-                                conn.clipboard = enabled;
-                                conn.send_permission(Permission::Clipboard, enabled).await;
-                                if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
-                                    s.write().unwrap().subscribe(
-                                        super::clipboard_service::NAME,
-                                        conn.inner.clone(), conn.can_sub_clipboard_service());
-                                }
-                            } else if &name == "audio" {
-                                conn.audio = enabled;
-                                conn.send_permission(Permission::Audio, enabled).await;
-                                if conn.authorized {
-                                    if let Some(s) = conn.server.upgrade() {
-                                        if conn.is_authed_view_camera_conn() {
-                                            if conn.voice_calling || !conn.audio_enabled() {
-                                                s.write().unwrap().subscribe(
-                                                    super::audio_service::NAME,
-                                                    conn.inner.clone(), conn.audio_enabled());
-                                            }
-                                        } else {
-                                            s.write().unwrap().subscribe(
-                                                super::audio_service::NAME,
-                                                conn.inner.clone(), conn.audio_enabled());
-                                        }
-                                    }
-                                }
-                            } else if &name == "file" {
-                                conn.file = enabled;
-                                conn.send_permission(Permission::File, enabled).await;
-                                #[cfg(feature = "unix-file-copy-paste")]
-                                if !enabled {
-                                    conn.try_empty_file_clipboard();
-                                }
-                                #[cfg(feature = "unix-file-copy-paste")]
-                                if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
-                                    s.write().unwrap().subscribe(
-                                        super::clipboard_service::FILE_NAME,
-                                        conn.inner.clone(),
-                                        conn.can_sub_file_clipboard_service(),
-                                    );
-                                }
-                            } else if &name == "restart" {
-                                conn.restart = enabled;
-                                conn.send_permission(Permission::Restart, enabled).await;
-                            } else if &name == "recording" {
-                                conn.recording = enabled;
-                                conn.send_permission(Permission::Recording, enabled).await;
-                            } else if &name == "block_input" {
-                                conn.block_input = enabled;
-                                conn.send_permission(Permission::BlockInput, enabled).await;
-                            } else if &name == "privacy_mode" {
-                                #[cfg(windows)]
-                                if !enabled {
-                                    conn.privacy_preparation = None;
-                                }
-                                // Keep permission state and runtime state consistent:
-                                // when revoking the permission, try to leave privacy mode first.
-                                // Otherwise we could end up in an inconsistent state where
-                                // permission looks disabled while privacy mode is still active.
-                                if !enabled && privacy_mode::is_in_privacy_mode() {
-                                    if let Some(conn_id) = privacy_mode::get_privacy_mode_conn_id() {
-                                        if conn_id == conn.inner.id() {
-                                            let impl_key =
-                                                privacy_mode::get_cur_impl_key().unwrap_or_default();
-                                            let turn_off_res =
-                                                privacy_mode::turn_off_privacy(conn_id, None);
-                                            match turn_off_res {
-                                                Some(Ok(_)) => {
-                                                    let msg_out = crate::common::make_privacy_mode_msg(
-                                                        back_notification::PrivacyModeState::PrvOffByPeer,
-                                                        impl_key.clone(),
-                                                    );
-                                                    conn.send(msg_out).await;
-                                                }
-                                                _ => {
-                                                    let msg_out = Self::turn_off_privacy_result_to_msg(
-                                                        turn_off_res,
-                                                        impl_key,
-                                                    );
-                                                    conn.send(msg_out).await;
-                                                    // Turn-off failed, so revert CM's optimistic toggle
-                                                    // and keep the previous permission value.
-                                                    conn.send_to_cm(ipc::Data::SwitchPermission {
-                                                        name: "privacy_mode".to_owned(),
-                                                        enabled: conn.privacy_mode,
-                                                    });
-                                                    continue;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                conn.privacy_mode = enabled;
-                                conn.send_permission(Permission::PrivacyMode, enabled).await;
-                            }
+                        ipc::Data::SwitchPermission { .. } => {
+                            // Removed in Mestra Remote: permissions come only from the ticket and never change mid-session.
                         }
                         ipc::Data::RawMessage(bytes) => {
                             allow_err!(conn.stream.send_raw(bytes).await);
@@ -1109,6 +978,7 @@ impl Connection<'_> {
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                                    conn.mestra_touch(&msg_in);
                                     if !conn.on_message(msg_in).await {
                                         break;
                                     }
@@ -1145,10 +1015,11 @@ impl Connection<'_> {
                         conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                     }
                 }
-                Ok(conns) = hbbs_rx.recv() => {
-                    if conns.contains(&id) {
+                _ = hbbs_rx.recv() => {
+                    // A lagged receiver may have dropped our own end message: the registry is the truth.
+                    if let Some(why) = crate::mestra::signal::closed(id) {
                         manual_disconnect = true;
-                        conn.send_close_reason_no_retry("Closed manually by web console").await;
+                        conn.send_close_reason_no_retry(&why).await;
                         conn.on_close("web console", true).await;
                         break;
                     }
@@ -1159,7 +1030,18 @@ impl Connection<'_> {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                    // Mestra Remote: the viewer echoes the number right behind each picture, which is how the host knows what is still
+                    // on its way (`mestra_host::pacing`). Counted before the send, so the time that takes counts too.
+                    let mark = matches!(&value.union, Some(message::Union::VideoFrame(_))).then(|| {
+                        let mut m = Message::new();
+                        m.set_test_delay(TestDelay { time: crate::mestra::pace::sent(id), ..Default::default() });
+                        m
+                    });
+                    let mut res = conn.stream.send(&value as &Message).await;
+                    if let (Ok(()), Some(m)) = (&res, &mark) {
+                        res = conn.stream.send(m).await;
+                    }
+                    if let Err(err) = res {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
@@ -1273,7 +1155,6 @@ impl Connection<'_> {
                         }
                     }
                     conn.file_remove_log_control.on_timer().drain(..).map(|x| conn.send_to_cm(x)).count();
-                    #[cfg(feature = "hwcodec")]
                     conn.update_supported_encoding();
                 }
                 _ = test_delay_timer.tick() => {
@@ -1442,7 +1323,7 @@ impl Connection<'_> {
         if let Some(mut forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
             self.stream.set_raw();
-            let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+            let mut hbbs_rx = crate::mestra::signal::signal_receiver();
             loop {
                 tokio::select! {
                     Some(data) = rx_from_cm.recv() => {
@@ -1485,10 +1366,10 @@ impl Connection<'_> {
                             bail!("Timeout");
                         }
                     }
-                    Ok(conns) = hbbs_rx.recv() => {
-                        if conns.contains(&self.inner.id) {
+                    _ = hbbs_rx.recv() => {
+                        if let Some(why) = crate::mestra::signal::closed(self.inner.id) {
                             // todo: check reconnect
-                            bail!("Closed manually by the web console");
+                            bail!("{why}");
                         }
                     }
                 }
@@ -1954,44 +1835,6 @@ impl Connection<'_> {
         if self.authorized {
             return true;
         }
-        if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
-            self.require_2fa.as_ref().map(|totp| {
-                let bot = crate::auth_2fa::TelegramBot::get();
-                let bot = match bot {
-                    Ok(Some(bot)) => bot,
-                    Err(err) => {
-                        log::error!("Failed to get telegram bot: {}", err);
-                        return;
-                    }
-                    _ => return,
-                };
-                let code = totp.generate_current();
-                if let Ok(code) = code {
-                    let text = format!(
-                        "2FA code: {}\n\nA new connection has been established to your device with ID {}. The source IP address is {}.",
-                        code,
-                        Config::get_id(),
-                        self.ip,
-                    );
-                    tokio::spawn(async move {
-                        if let Err(err) =
-                            crate::auth_2fa::send_2fa_code_to_telegram(&text, bot).await
-                        {
-                            log::error!("Failed to send 2fa code to telegram bot: {}", err);
-                        }
-                    });
-                }
-            });
-            self.awaiting_2fa = true;
-            self.send_login_error(crate::client::REQUIRE_2FA).await;
-            // Keep the connection alive so the client can continue with 2FA.
-            return true;
-        }
-        self.awaiting_2fa = false;
-        // The later check also covers revocation while connection setup awaits.
-        if !self.check_trusted_device().await {
-            return false;
-        }
         if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await {
             return keep_alive;
         }
@@ -2002,16 +1845,12 @@ impl Connection<'_> {
         if !self.connect_port_forward_if_needed().await {
             return false;
         }
-        if !self.check_trusted_device().await {
-            return false;
-        }
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         self.unauthorized_id = None;
         // One-time means gone once it has let a peer in, not once that peer
         // leaves. This session's later logins come in on the password the
         // session remembers, so they are not affected.
-        password::update_temporary_password();
         // Releases the budget `check_id_whitelist` charges against this address: only a peer
         // that got this far proved more than a self-reported id.
         self.clear_id_whitelist_failures();
@@ -2128,6 +1967,10 @@ impl Connection<'_> {
         if camera::is_camera_supported() {
             platform_additions.insert("support_view_camera".into(), json!(true));
         }
+
+        // Its own field, not a suffix on `version`: peers read that one as a number.
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        platform_additions.insert("mestra_commit".into(), json!(crate::mestra::build_commit()));
 
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         if !platform_additions.is_empty() {
@@ -2267,7 +2110,10 @@ impl Connection<'_> {
             pi.encoding = Some(supported_encoding).into();
             let select_screen_msg = super::display_service::is_inited_msg();
 
-            try_activate_screen();
+            // Mestra Remote: it nudges the mouse, and a view ticket never sends input. The session's wake lock keeps the display on.
+            if self.keyboard {
+                try_activate_screen();
+            }
 
             let displays_on_login = match select_screen_msg {
                 Some(msg_out) => {
@@ -2889,7 +2735,8 @@ impl Connection<'_> {
                 }
             }
         }
-        Self::is_permission_enabled_locally(enable_prefix_option)
+        // Mestra Remote: a permission is on only when the admitting ticket set it. No local option, no hbbs push.
+        false
     }
 
     fn update_codec_on_login(&self) {
@@ -3000,6 +2847,110 @@ impl Connection<'_> {
         }
     }
 
+    /// Mestra Remote: the viewer sent input or a file, so a session that controls is not idle.
+    fn mestra_touch(&self, msg: &Message) {
+        let Some(sid) = &self.mestra_session else {
+            return;
+        };
+        let used = matches!(
+            msg.union,
+            Some(message::Union::MouseEvent(_))
+                | Some(message::Union::PointerDeviceEvent(_))
+                | Some(message::Union::KeyEvent(_))
+                | Some(message::Union::FileAction(_))
+                | Some(message::Union::FileResponse(_))
+        );
+        if used {
+            crate::mestra::signal::touch(sid);
+        }
+    }
+
+    /// Mestra Remote: the only way in. A valid unexpired single-use ticket for this screen id, carried as the raw bytes of
+    /// `LoginRequest.password`, over a secured stream; nothing else (no password, remembered session, trusted device,
+    /// click-to-approve or address-book token). Every refusal sends the same text and fails closed.
+    async fn mestra_admit(&mut self, lr: &LoginRequest) -> bool {
+        use mestra_ticket::SessionKind;
+        let kind = match &lr.union {
+            None => SessionKind::Desktop,
+            Some(login_request::Union::FileTransfer(_)) => SessionKind::FileTransfer,
+            Some(login_request::Union::PortForward(_)) => SessionKind::PortForward,
+            Some(login_request::Union::ViewCamera(_)) => SessionKind::ViewCamera,
+            Some(login_request::Union::Terminal(_)) => SessionKind::Terminal,
+            // The union is non-exhaustive: a kind this build does not know has no ticket kind, so it is refused.
+            Some(_) => {
+                log::warn!("mestra remote: login refused: unknown session kind");
+                self.send_login_error(crate::mestra::REFUSED).await;
+                sleep(1.).await;
+                return false;
+            }
+        };
+        // No per-address failure lockout here: behind the relay every viewer shares an address, and a lockout adds
+        // nothing against an Ed25519 signature. Failures are slowed by the 1 s sleep below.
+        let secured = self.stream.is_secured();
+        match crate::mestra::login(&lr.username, &lr.password, kind, secured) {
+            Err(why) => {
+                log::warn!("mestra remote: login refused: {}", why);
+                self.send_login_error(crate::mestra::REFUSED).await;
+                sleep(1.).await;
+                false
+            }
+            Ok(adm) => {
+                let sid = adm.admitted.ticket.session_id;
+                // Registered first, so an END or HOLD that arrives while the notice comes up is not missed.
+                crate::mestra::signal::register(sid, self.inner.id());
+                // `Drop` unregisters and takes the notice down on any exit from here.
+                self.mestra_session = Some(sid);
+                // The notice is on the screen before anything of it is shared; without it there is no session.
+                let wanted = adm.notice.is_some();
+                let shown = match adm.notice {
+                    Some(n) => tokio::task::spawn_blocking(move || crate::mestra::show_notice(sid, n))
+                        .await
+                        .unwrap_or(false),
+                    None => true,
+                };
+                self.mestra_notice = shown && wanted;
+                if !shown || crate::mestra::is_held() || crate::mestra::signal::closed(self.inner.id()).is_some() {
+                    log::warn!("mestra remote: login refused: notice shown: {shown}, or ended while starting");
+                    self.send_login_error(crate::mestra::REFUSED).await;
+                    sleep(1.).await;
+                    return false;
+                }
+                let p = adm.admitted.policy;
+                if let Some(login_request::Union::FileTransfer(ft)) = &lr.union {
+                    // Only reachable when the ticket carried the file flag (`policy_for`).
+                    self.file_transfer = Some((ft.dir.clone(), ft.show_hidden));
+                }
+                self.keyboard = p.keyboard;
+                if p.keyboard {
+                    crate::mestra::signal::controls(&sid);
+                }
+                self.clipboard = p.clipboard;
+                self.audio = p.audio;
+                self.file = p.file;
+                self.restart = p.restart;
+                self.recording = p.recording;
+                self.block_input = p.block_input;
+                self.privacy_mode = p.privacy_mode;
+                let cp = ControlPermissions {
+                    permissions: adm.admitted.control_permissions,
+                    ..Default::default()
+                };
+                raii::ControlPermissionsID::set(self.inner.id(), &cp);
+                self.control_permissions = Some(cp);
+                if !self.send_logon_response_and_keep_alive().await {
+                    return false;
+                }
+                // Host-local backstop beside Mestra's own end: the session cannot outlive the configured cap.
+                let (conn_id, secs) = (self.inner.id(), adm.max_session_secs);
+                tokio::spawn(async move {
+                    sleep(secs as f32).await;
+                    crate::mestra::signal::end_at_limit(conn_id);
+                });
+                true
+            }
+        }
+    }
+
     async fn handle_login_request_without_validation(&mut self, lr: &LoginRequest) {
         self.lr = lr.clone();
         self.peer_argb = crate::str2color(&format!("{}{}", &lr.my_id, &lr.my_platform), 0xff);
@@ -3059,232 +3010,19 @@ impl Connection<'_> {
             if !self.check_login_scope(&lr).await {
                 return false;
             }
-            self.awaiting_2fa = false;
-            self.trusted_device = None;
-            if !self.authorized {
-                self.require_2fa = crate::auth_2fa::get_2fa(None);
-            }
             self.handle_login_request_without_validation(&lr).await;
             if self.authorized {
                 return true;
             }
             self.reset_session_scope_for_login();
-            if !self.check_id_whitelist().await {
-                return false;
-            }
-            match lr.union {
-                Some(login_request::Union::FileTransfer(ft)) => {
-                    if !Self::permission(
-                        keys::OPTION_ENABLE_FILE_TRANSFER,
-                        &self.control_permissions,
-                    ) {
-                        self.send_login_error("No permission of file transfer")
-                            .await;
-                        sleep(1.).await;
-                        return false;
-                    }
-                    self.file_transfer = Some((ft.dir, ft.show_hidden));
-                }
-                Some(login_request::Union::ViewCamera(_vc)) => {
-                    if !Self::permission(keys::OPTION_ENABLE_CAMERA, &self.control_permissions) {
-                        self.send_login_error("No permission of viewing camera")
-                            .await;
-                        sleep(1.).await;
-                        return false;
-                    }
-                    self.view_camera = true;
-                }
-                Some(login_request::Union::Terminal(terminal)) => {
-                    if !Self::permission(keys::OPTION_ENABLE_TERMINAL, &self.control_permissions) {
-                        self.send_login_error("No permission of terminal").await;
-                        sleep(1.).await;
-                        return false;
-                    }
-                    #[cfg(target_os = "windows")]
-                    if !lr.os_login.username.is_empty() && !crate::platform::is_installed() {
-                        self.send_login_error("Supported only in the installed version.")
-                            .await;
-                        sleep(1.).await;
-                        return false;
-                    }
-
-                    self.terminal = true;
-                    if let Some(o) = self.options_in_login.as_ref() {
-                        self.terminal_persistent =
-                            o.terminal_persistent.enum_value() == Ok(BoolOption::Yes);
-                    }
-                    self.terminal_service_id = terminal.service_id;
-                }
-                Some(login_request::Union::PortForward(mut pf)) => {
-                    if !Self::permission(keys::OPTION_ENABLE_TUNNEL, &self.control_permissions) {
-                        self.send_login_error("No permission of IP tunneling").await;
-                        sleep(1.).await;
-                        return false;
-                    }
-                    let (addr, _is_rdp) = Self::normalize_port_forward_target(&mut pf);
-                    self.port_forward_address = addr;
-                }
-                _ => {
-                    if !self.check_privacy_mode_on().await {
-                        return false;
-                    }
-                }
-            }
-
-            self.stream.set_send_timeout(
-                if self.file_transfer.is_some()
-                    || self.terminal
-                    || matches!(self.lr.union, Some(login_request::Union::PortForward(_)))
-                {
-                    SEND_TIMEOUT_OTHER
-                } else {
-                    SEND_TIMEOUT_VIDEO
-                },
-            );
-
-            if !crate::common::is_direct_ip_access(&lr.username) && lr.username != Config::get_id()
-            {
-                self.send_login_error_before_close(crate::client::LOGIN_MSG_OFFLINE)
-                    .await;
-                return false;
-            }
-
-            #[cfg(target_os = "windows")]
-            if self.terminal
-                && lr.os_login.username.trim().is_empty()
-                && crate::platform::is_prelogin()
-            {
-                self.send_login_error(
-                    "No active console user logged on, please connect and logon first.",
-                )
-                .await;
-                sleep(1.).await;
-                return false;
-            }
-
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
-                self.try_start_cm_ipc();
-            }
-
-            // https://github.com/rustdesk/rustdesk-server-pro/discussions/646
-            // `is_logon` is used to check login with `OPTION_ALLOW_LOGON_SCREEN_PASSWORD` == "Y".
-            // `is_logon_ui()` is a fallback for logon UI detection on Windows.
-            #[cfg(target_os = "windows")]
-            let is_logon = || {
-                crate::platform::is_prelogin() || crate::platform::is_locked() || {
-                    match crate::platform::is_logon_ui() {
-                        Ok(result) => result,
-                        Err(e) => {
-                            log::error!("Failed to detect logon UI: {:?}", e);
-                            false
-                        }
-                    }
-                }
-            };
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let is_logon = || crate::platform::is_prelogin() || crate::platform::is_locked();
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let is_logon = || crate::platform::is_prelogin();
-
-            let allow_logon_screen_password =
-                crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
-                    && is_logon();
-
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
-                || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
-            {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
-                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
-                    {
-                        return keep_alive;
-                    }
-                }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
-                if hbb_common::get_version_number(&lr.version)
-                    >= hbb_common::get_version_number("1.2.0")
-                {
-                    self.send_login_error(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS)
-                        .await;
-                }
-                return true;
-            } else if self.is_recent_session(false) {
-                if !self.send_logon_response_and_keep_alive().await {
-                    return false;
-                }
-                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
-            } else if lr.password.is_empty() {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
-                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
-                    {
-                        return keep_alive;
-                    }
-                }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
-            } else {
-                let (failure, res) = self.check_failure(0).await;
-                if !res {
-                    return true;
-                }
-                if !self.validate_password(allow_logon_screen_password) {
-                    self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
-                    self.check_update_temporary_password(false);
-                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
-                        .await;
-                    self.try_start_cm(lr.my_id, lr.my_name, false);
-                } else {
-                    self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
-                    if !self.begin_trusted_device().await {
-                        return false;
-                    }
-                    if !self.send_logon_response_and_keep_alive().await {
-                        return false;
-                    }
-                    self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
-                }
-            }
-        } else if let Some(message::Union::Auth2fa(tfa)) = msg.union {
-            // A 2FA response may arrive after click authorization has completed.
-            // Ignore it unless this connection is still waiting for the response.
-            if !self.awaiting_2fa {
-                return true;
-            }
-            let (failure, res) = self.check_failure(1).await;
-            if !res {
-                return true;
-            }
-            if let Some(totp) = self.require_2fa.as_ref() {
-                if let Ok(res) = totp.check_current(&tfa.code) {
-                    if res {
-                        self.update_failure(failure, true, 1);
-                        self.require_2fa.take();
-                        self.set_conn_audit_two_factor(ConnAuditTwoFactor::Totp);
-                        if let Some(attempt) = self.trusted_device.as_mut() {
-                            attempt.enroll = tfa.trust_this_device;
-                        }
-                        raii::AuthedConnID::set_session_2fa(self.session_key());
-                        if !self.send_logon_response_and_keep_alive().await {
-                            return false;
-                        }
-                        self.try_start_cm(
-                            self.lr.my_id.to_owned(),
-                            self.lr.my_name.to_owned(),
-                            self.authorized,
-                        );
-                    } else {
-                        self.update_failure(failure, false, 1);
-                        self.send_login_error(crate::client::LOGIN_MSG_2FA_WRONG)
-                            .await;
-                    }
-                }
-            }
+            return self.mestra_admit(&lr).await;
         } else if let Some(message::Union::TestDelay(t)) = msg.union {
             if t.from_client {
                 let mut msg_out = Message::new();
                 msg_out.set_test_delay(t);
                 self.inner.send(msg_out.into());
+            } else if t.time != 0 {
+                crate::mestra::pace::echoed(self.inner.id(), t.time);
             } else {
                 if let Some(tm) = self.last_test_delay {
                     self.last_test_delay = None;
@@ -3294,50 +3032,6 @@ impl Connection<'_> {
                         .unwrap()
                         .user_network_delay(self.inner.id(), new_delay);
                     self.network_delay = new_delay;
-                }
-            }
-        } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
-            #[cfg(feature = "flutter")]
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if let Some(lr) = _s.lr.clone().take() {
-                SWITCH_SIDES_UUID
-                    .lock()
-                    .unwrap()
-                    .retain(|_, v| v.0.elapsed() < SWITCH_SIDES_UUID_TTL);
-                let uuid_old = SWITCH_SIDES_UUID.lock().unwrap().remove(&lr.my_id);
-                if let Ok(uuid) = uuid::Uuid::from_slice(_s.uuid.to_vec().as_ref()) {
-                    if let Some((_instant, uuid_old)) = uuid_old {
-                        if uuid == uuid_old {
-                            if lr.union.is_some() {
-                                log::warn!(
-                                    "Rejected switch sides response for non-remote-desktop session; closing connection"
-                                );
-                                self.send_login_error_before_close("Connection not allowed")
-                                    .await;
-                                return false;
-                            }
-                            self.reset_session_scope_for_login();
-                            self.handle_login_request_without_validation(&lr).await;
-                            // Switching sides authorizes without a password, so it must not bypass
-                            // the whitelist, which can be a locked policy pushed by the server.
-                            if !self.check_id_whitelist().await {
-                                return false;
-                            }
-                            self.from_switch = true;
-                            self.trusted_device = None;
-                            self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SwitchSides);
-                            if !self.send_logon_response_and_keep_alive().await {
-                                return false;
-                            }
-                            self.try_start_cm(
-                                lr.my_id.clone(),
-                                lr.my_name.clone(),
-                                self.authorized,
-                            );
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            self.try_start_cm_ipc();
-                        }
-                    }
                 }
             }
         } else if self.authorized {
@@ -3597,6 +3291,10 @@ impl Connection<'_> {
                 }
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 Some(message::Union::Cliprdr(clip)) => {
+                    // Files move only when the ticket allowed files.
+                    if !self.file {
+                        return true;
+                    }
                     if let Some(cliprdr::Union::Files(files)) = &clip.union {
                         self.post_file_audit(
                             FileAuditType::RemoteReceive,
@@ -4072,9 +3770,7 @@ impl Connection<'_> {
                     }
                     #[cfg(windows)]
                     Some(misc::Union::ToggleVirtualDisplay(t)) => {
-                        if !self.view_camera {
-                            self.toggle_virtual_display(t).await;
-                        }
+                        // Removed in Mestra Remote: not reachable by a ticketed session.
                     }
                     Some(misc::Union::TogglePrivacyMode(t)) => {
                         if !self.view_camera {
@@ -4082,9 +3778,7 @@ impl Connection<'_> {
                         }
                     }
                     Some(misc::Union::ChatMessage(c)) => {
-                        self.send_to_cm(ipc::Data::ChatMessage { text: c.text });
-                        self.chat_unanswered = true;
-                        self.update_auto_disconnect_timer();
+                        // Removed in Mestra Remote: not reachable by a ticketed session.
                     }
                     Some(misc::Union::Option(o)) => {
                         if self.authed_conn_type() == Some(AuthConnType::Remote) {
@@ -4131,20 +3825,9 @@ impl Connection<'_> {
                             }
                         }
                     }
+                    // Mestra Remote: a viewer can never start the portable-service/UAC elevation helper.
                     #[cfg(windows)]
-                    Some(misc::Union::ElevationRequest(r)) => match r.union {
-                        Some(elevation_request::Union::Direct(_)) => {
-                            self.handle_elevation_request(portable_client::StartPara::Direct)
-                                .await;
-                        }
-                        Some(elevation_request::Union::Logon(r)) => {
-                            self.handle_elevation_request(portable_client::StartPara::Logon(
-                                r.username, r.password,
-                            ))
-                            .await;
-                        }
-                        _ => {}
-                    },
+                    Some(misc::Union::ElevationRequest(_)) => {}
                     Some(misc::Union::AudioFormat(format)) => {
                         if !self.disable_audio {
                             // Drop the audio sender previously.
@@ -4158,22 +3841,7 @@ impl Connection<'_> {
                     #[cfg(feature = "flutter")]
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     Some(misc::Union::SwitchSidesRequest(s)) => {
-                        if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
-                            if crate::server::insert_pending_switch_sides_uuid(
-                                self.lr.my_id.clone(),
-                                uuid.clone(),
-                            ) {
-                                crate::run_me(vec![
-                                    "--connect",
-                                    &self.lr.my_id,
-                                    "--switch_uuid",
-                                    uuid.to_string().as_ref(),
-                                ])
-                                .ok();
-                            }
-                            self.on_close("switch sides", false).await;
-                            return false;
-                        }
+                        // Removed in Mestra Remote: not reachable by a ticketed session.
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     Some(misc::Union::ChangeResolution(r)) => {
@@ -4195,35 +3863,9 @@ impl Connection<'_> {
                         .lock()
                         .unwrap()
                         .user_record(self.inner.id(), status),
+                    // Mestra Remote: no switching to another Windows session from the viewer.
                     #[cfg(windows)]
-                    Some(misc::Union::SelectedSid(sid)) => {
-                        if let Some(current_process_sid) =
-                            crate::platform::get_current_process_session_id()
-                        {
-                            let sessions = crate::platform::get_available_sessions(false);
-                            if crate::platform::is_installed()
-                                && crate::platform::is_share_rdp()
-                                && raii::AuthedConnID::non_port_forward_conn_count() == 1
-                                && sessions.len() > 1
-                                && current_process_sid != sid
-                                && sessions.iter().any(|e| e.sid == sid)
-                            {
-                                std::thread::spawn(move || {
-                                    let _ = ipc::connect_to_user_session(Some(sid));
-                                });
-                                return false;
-                            }
-                            if self.file_transfer.is_some() {
-                                if let Some((dir, show_hidden)) = self.delayed_read_dir.take() {
-                                    self.read_dir(&dir, show_hidden);
-                                }
-                            } else if self.view_camera {
-                                self.try_sub_camera_displays();
-                            } else if !self.terminal {
-                                self.try_sub_monitor_services();
-                            }
-                        }
-                    }
+                    Some(misc::Union::SelectedSid(_)) => {}
                     Some(misc::Union::MessageQuery(mq)) => {
                         if let Some(msg_out) = video_service::make_display_changed_msg(
                             mq.switch_display as _,
@@ -4258,16 +3900,7 @@ impl Connection<'_> {
                     }
                 }
                 Some(message::Union::VoiceCallRequest(request)) => {
-                    if request.is_connect {
-                        self.voice_call_request_timestamp = Some(
-                            NonZeroI64::new(request.req_timestamp)
-                                .unwrap_or(NonZeroI64::new(get_time()).unwrap()),
-                        );
-                        // Notify the connection manager.
-                        self.send_to_cm(Data::VoiceCallIncoming);
-                    } else {
-                        self.close_voice_call().await;
-                    }
+                    // Removed in Mestra Remote: not reachable by a ticketed session.
                 }
                 Some(message::Union::VoiceCallResponse(_response)) => {
                     // TODO: Maybe we can do a voice call from cm directly.
@@ -4285,10 +3918,7 @@ impl Connection<'_> {
                 }
                 Some(message::Union::PortForwardChannel(ch)) => self.handle_port_forward_channel(ch),
                 Some(message::Union::TerminalAction(action)) => {
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    allow_err!(self.handle_terminal_action(action).await);
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    log::warn!("Terminal action received but not supported on this platform");
+                    // Removed in Mestra Remote: not reachable by a ticketed session.
                 }
                 _ => {}
             }
@@ -5127,11 +4757,6 @@ impl Connection<'_> {
         if let Some(q) = o.supported_decoding.clone().take() {
             scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Update(self.inner.id(), q));
         }
-        if let Ok(q) = o.lock_after_session_end.enum_value() {
-            if q != BoolOption::NotSet {
-                self.lock_after_session_end = q == BoolOption::Yes;
-            }
-        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Ok(q) = o.show_remote_cursor.enum_value() {
             if q != BoolOption::NotSet {
@@ -5297,7 +4922,8 @@ impl Connection<'_> {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Ok(q) = o.show_my_cursor.enum_value() {
-            if q != BoolOption::NotSet {
+            // Mestra Remote: it starts a process on the screen, which a view must not.
+            if q != BoolOption::NotSet && self.keyboard {
                 use crate::whiteboard;
                 self.show_my_cursor = q == BoolOption::Yes;
                 #[cfg(target_os = "windows")]
@@ -5548,7 +5174,7 @@ impl Connection<'_> {
         }
     }
 
-    async fn on_close(&mut self, reason: &str, lock: bool) {
+    async fn on_close(&mut self, reason: &str, _lock: bool) {
         if self.closed {
             return;
         }
@@ -5566,16 +5192,7 @@ impl Connection<'_> {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
-        if lock
-            && self.lock_after_session_end
-            && self.keyboard
-            && !raii::AuthedConnID::session_reconnected(self.inner.id(), &self.session_key())
-        {
-            #[cfg(target_os = "macos")]
-            privacy_mode::macos::turn_off_before_lock(self.inner.id());
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            lock_screen().await;
-        }
+        // Mestra Remote: the PC is never locked at the end of a session, whatever the viewer asks: the lock screen would cover the Player.
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let data = if self.chat_unanswered || self.file_transferred && cfg!(feature = "flutter") {
             ipc::Data::Disconnected
@@ -5999,7 +5616,6 @@ impl Connection<'_> {
             .map(|t| t.0 = Instant::now());
     }
 
-    #[cfg(feature = "hwcodec")]
     fn update_supported_encoding(&mut self) {
         let Some(last) = &self.last_supported_encoding else {
             return;
@@ -6520,7 +6136,7 @@ impl Connection<'_> {
     #[cfg(all(target_os = "windows", feature = "flutter"))]
     async fn send_printer_request(&mut self, data: Vec<u8>) {
         // This path is only used to identify the printer job.
-        let path = format!("RustDesk://FsJob//Printer/{}", get_time());
+        let path = format!("MestraRemote://FsJob//Printer/{}", get_time());
 
         let msg = fs::new_send(0, fs::JobType::Printer, path.clone(), 1, false);
         self.send(msg).await;
@@ -6604,53 +6220,6 @@ impl Connection<'_> {
 
         Ok(())
     }
-}
-
-#[cfg(feature = "flutter")]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn insert_switch_sides_uuid(id: String, uuid: uuid::Uuid) {
-    SWITCH_SIDES_UUID
-        .lock()
-        .unwrap()
-        .insert(id, (tokio::time::Instant::now(), uuid));
-}
-
-#[cfg(feature = "flutter")]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn insert_pending_switch_sides_uuid(id: String, uuid: uuid::Uuid) -> bool {
-    let mut uuids = PENDING_SWITCH_SIDES_UUID.lock().unwrap();
-    uuids.retain(|_, (instant, _, _)| instant.elapsed() < SWITCH_SIDES_UUID_TTL);
-    if uuids.get(&id).map(|(_, stored_uuid, _)| stored_uuid) == Some(&uuid) {
-        return false;
-    }
-    uuids.insert(id, (tokio::time::Instant::now(), uuid, false));
-    true
-}
-
-#[cfg(feature = "flutter")]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn has_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
-    let mut uuids = PENDING_SWITCH_SIDES_UUID.lock().unwrap();
-    uuids.retain(|_, (instant, _, _)| instant.elapsed() < SWITCH_SIDES_UUID_TTL);
-    uuids
-        .get(id)
-        .map(|(_, stored_uuid, claimed)| stored_uuid == uuid && !*claimed)
-        == Some(true)
-}
-
-#[cfg(feature = "flutter")]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
-    let mut uuids = PENDING_SWITCH_SIDES_UUID.lock().unwrap();
-    uuids.retain(|_, (instant, _, _)| instant.elapsed() < SWITCH_SIDES_UUID_TTL);
-    // Keep claimed entries until expiry so replaying a request cannot launch another connection.
-    if let Some((_, stored_uuid, claimed)) = uuids.get_mut(id) {
-        if stored_uuid == uuid && !*claimed {
-            *claimed = true;
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -7015,6 +6584,12 @@ impl Default for PortableState {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
+        if let Some(sid) = self.mestra_session.take() {
+            crate::mestra::signal::unregister(&sid, self.inner.id());
+            if self.mestra_notice {
+                crate::mestra::hide_notice(sid);
+            }
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.release_pressed_modifiers();
 
@@ -7167,21 +6742,6 @@ mod raii {
     pub struct AuthedConnID(i32, AuthConnType);
 
     impl AuthedConnID {
-        pub(super) fn is_newer_session_remote(c: &AuthedConn, id: i32, key: &SessionKey) -> bool {
-            c.conn_id > id && c.conn_type == AuthConnType::Remote && &c.session_key == key
-        }
-
-        /// Whether a newer remote control connection of this session has replaced this one. A
-        /// controlling peer whose link dies reconnects while the connection it left behind runs
-        /// on here until its own timeout; locking for that one would lock a session that has
-        /// already resumed on its replacement.
-        pub fn session_reconnected(id: i32, key: &SessionKey) -> bool {
-            let conns = AUTHED_CONNS.lock().unwrap();
-            conns
-                .iter()
-                .any(|c| Self::is_newer_session_remote(c, id, key))
-        }
-
         pub fn new(
             conn_id: i32,
             conn_type: AuthConnType,
@@ -7332,6 +6892,7 @@ mod raii {
                     .lock()
                     .unwrap()
                     .on_connection_close(self.0);
+                crate::mestra::pace::closed(self.0);
             }
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -7373,13 +6934,19 @@ mod raii {
 
     impl Drop for ControlPermissionsID {
         fn drop(&mut self) {
-            if self.control_permissions.is_some() {
-                let mut lock = CONTROL_PERMISSIONS_ARRAY.lock().unwrap();
-                lock.retain(|(conn_id, _)| *conn_id != self.id);
-            }
+            // Always: a ticket sets the permissions after construction (`set`).
+            let mut lock = CONTROL_PERMISSIONS_ARRAY.lock().unwrap();
+            lock.retain(|(conn_id, _)| *conn_id != self.id);
         }
     }
     impl ControlPermissionsID {
+        /// Register the permissions a ticket granted this connection (replaces any earlier entry).
+        pub fn set(id: i32, control_permissions: &ControlPermissions) {
+            let mut lock = CONTROL_PERMISSIONS_ARRAY.lock().unwrap();
+            lock.retain(|(conn_id, _)| *conn_id != id);
+            lock.push((id, control_permissions.clone()));
+        }
+
         pub fn new(id: i32, control_permissions: &Option<ControlPermissions>) -> Self {
             if let Some(s) = control_permissions {
                 CONTROL_PERMISSIONS_ARRAY
@@ -7753,25 +7320,6 @@ mod test {
         assert_eq!(unauthorized_count(), 0);
     }
 
-    #[cfg(feature = "flutter")]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    #[test]
-    fn test_pending_switch_sides_uuid_is_claimed_once() {
-        let id = uuid::Uuid::new_v4().to_string();
-        let uuid = uuid::Uuid::new_v4();
-        let other_uuid = uuid::Uuid::new_v4();
-        assert!(insert_pending_switch_sides_uuid(id.clone(), uuid.clone()));
-
-        assert!(!insert_pending_switch_sides_uuid(id.clone(), uuid.clone()));
-        assert!(has_pending_switch_sides_uuid(&id, &uuid));
-        assert!(!has_pending_switch_sides_uuid(&id, &other_uuid));
-        assert!(!claim_pending_switch_sides_uuid("other-peer", &uuid));
-        assert!(!claim_pending_switch_sides_uuid(&id, &other_uuid));
-        assert!(claim_pending_switch_sides_uuid(&id, &uuid));
-        assert!(!has_pending_switch_sides_uuid(&id, &uuid));
-        assert!(!claim_pending_switch_sides_uuid(&id, &uuid));
-        assert!(!insert_pending_switch_sides_uuid(id, uuid));
-    }
 
     #[test]
     fn login_scope_latches_session_scope_across_login_retries() {
@@ -8232,40 +7780,5 @@ mod test {
             Connection::scoped_login_option(AuthConnType::FileTransfer, &option);
         assert!(scoped.is_none());
         assert_eq!(violation, Some("login.option"));
-    }
-
-    #[test]
-    fn only_a_newer_remote_control_of_the_same_session_keeps_the_screen_unlocked() {
-        let replaced_by = super::raii::AuthedConnID::is_newer_session_remote;
-
-        let key = |session_id, peer: &str| SessionKey {
-            peer_id: peer.to_owned(),
-            name: "".to_owned(),
-            session_id,
-        };
-        let conn = |conn_id, conn_type, session_key| AuthedConn {
-            conn_id,
-            conn_type,
-            session_key,
-            sender: mpsc::unbounded_channel().0,
-            printer: false,
-        };
-        let mine = key(7, "peer");
-        let remote = AuthConnType::Remote;
-
-        assert!(replaced_by(&conn(3, remote, mine.clone()), 2, &mine));
-        // An older one, and itself: of connections ending at once only the last still locks.
-        assert!(!replaced_by(&conn(1, remote, mine.clone()), 2, &mine));
-        assert!(!replaced_by(&conn(2, remote, mine.clone()), 2, &mine));
-        // A kind that keeps no screen in use.
-        assert!(!replaced_by(
-            &conn(3, AuthConnType::Terminal, mine.clone()),
-            2,
-            &mine
-        ));
-        // Another session of this peer, and another peer on the same session id: `SessionKey`
-        // is all three fields, and either of those is someone else's screen to lock.
-        assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
-        assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
     }
 }

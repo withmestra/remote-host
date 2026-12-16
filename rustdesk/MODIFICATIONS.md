@@ -1,0 +1,44 @@
+# Modifications to RustDesk
+
+Dated notices under AGPL-3.0 section 5(a). Upstream copyright notices are kept in every file. This list is of what the tree does
+now, not of intentions. The base is RustDesk's `master` at commit 115f0e8 of 15 December 2026, 39 commits after the 1.5.5 release, with
+`hbb_common` at 4aa4ed2; it is the first commit of the source repository (`SOURCE-OFFER.md`), unchanged, and the full
+change set is the difference from it.
+
+16 and 17 December 2026, Mestra (16 December unless a line says 17):
+
+- **Login.** `src/server/connection.rs` admits a session only with a valid Mestra ticket (`src/mestra/`, crates `mestra-ticket`,
+  `mestra-host`). Password, remembered-session, trusted-device, two-factor, click-to-approve and web-console authorization are
+  removed, and so is the switch-sides path (its response arm, its IPC arms and its bookkeeping) and the `flutter` feature that
+  compiled it. Permissions come from the ticket only. Chat, voice call, virtual display, switch-sides requests, the RustDesk
+  terminal, elevation requests and session selection from the viewer are ignored.
+- **Transport.** `src/server.rs` ignores the relay's `secure` flag and refuses a peer that skips or declines the key exchange.
+- **Configuration.** No default server, key or API server. The relay, screen id and options come from a Mestra-signed file
+  (`mestra::init`, called from `load_custom_client`). RustDesk's signed `custom.txt`, settings from the exe name or environment,
+  and the settings and config IPC messages are removed. The host does not register until the signed config is loaded.
+- **Removed or switched off.** Update check and updater, web console heartbeat, audit and strategy push (`get_api_server` returns
+  nothing; the heartbeat thread does not start), telemetry request, direct (LAN/IP) server and LAN discovery, session recording
+  (`webm`), printer driver, hardware codec (`hwcodec`, FFmpeg), `default_net` (the unlicensed fork), `impersonate-system`, the
+  command-line configuration options, the installer entry points, packaging for other platforms, Flutter UI sources, RustDesk's logo,
+  app icons and artwork, default WebRTC STUN servers.
+- **Added.** Ticket and config verification, nonce record, kill switch and End commands from the Player (`mestra::pipe`), the
+  "being viewed" notice (`mestra::notice_win`), the install and removal script, third-party licence texts.
+- **H.264.** Hardware H.264 through Windows Media Foundation (crate `mestra-h264`, seam `libs/scrap/src/common/h264.rs`) in place of
+  `hwcodec`: negotiation in `libs/scrap/src/common/codec.rs`, the `--check-h264` probe in `src/main.rs`, a key frame on refresh without
+  a new encoder and no message for an empty frame in `src/server/video_service.rs`, fewer and slower repeats on a still screen in
+  `src/server/video_service/static_refresh.rs`, and the host again tells viewers when its codecs change (`src/server/connection.rs`).
+  An orderly stop (`src/ipc.rs`) and the exit code the service sees (`src/platform/windows.rs`) tell an encoder crash from a kill, for which
+  the service also accepts preshutdown; `--server` shows no error boxes (`src/main.rs`); the QoS lock is free while a bitrate is set; the
+  crash handler no longer turns `enable-hwcodec` off (`libs/base/src/platform/mod.rs`).
+- **Pictures, mouse and sessions.** New pictures wait while earlier ones are still on their way (`src/mestra/pace.rs`); the mouse lands on the
+  pixel asked for (`libs/enigo/src/absolute.rs`); the relay answer goes out on the registered connection (`src/rendezvous_mediator.rs`);
+  no session end locks the PC (`src/server/connection.rs`); the host tells viewers the commit it was built from.
+- **17 December.** The viewer's lock-screen key is refused (`src/server/input_service.rs`); a clock or ticker no longer restarts the sharpening
+  of a still picture (`src/server/video_service/static_refresh.rs`, `src/server/video_service.rs`); a notice that is blank counts as not
+  shown and is painted again, and is drawn only when its text changes (`src/mestra/notice_win.rs`);
+  the last picture of RustDesk's logo, in the unused windows, is blank (`src/ui.rs`).
+- **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side
+  (`src/client*`), its updater (`src/updater*`), LAN discovery (`src/lan.rs`), the direct server in `src/rendezvous_mediator.rs` and the web
+  console's client (`src/hbbs_http*`), which has no server to ask. `--cm` and `--whiteboard` return at once. `libs/remote_printer` and
+  `libs/scrap/src/common/record.rs` are stubs, so that the code that names them compiles.
+- **Renamed.** Product, service, registry and directory names to Mestra Remote.

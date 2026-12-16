@@ -1067,6 +1067,10 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
+    // Mestra Remote: no update check. The Mestra Player delivers new builds.
+    if true {
+        return;
+    }
     if is_custom_client() {
         return;
     }
@@ -1109,7 +1113,7 @@ pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String>
         ["rustdesk", "rustdesk", "releases", "tag", release_id] => *release_id,
         ["rustdesk", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
         _ => bail!(
-            "Update URL is not a RustDesk release tag URL: {}",
+            "Update URL is not a Mestra Remote release tag URL: {}",
             update_url
         ),
     };
@@ -1186,6 +1190,10 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+    // Mestra Remote: no update check (no api.rustdesk.com, no GitHub).
+    if true {
+        return Ok(());
+    }
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
     let proxy_conf = Config::get_socks();
@@ -1238,7 +1246,7 @@ pub fn get_app_name() -> String {
 
 #[inline]
 pub fn is_rustdesk() -> bool {
-    hbb_common::config::APP_NAME.read().unwrap().eq("RustDesk")
+    hbb_common::config::APP_NAME.read().unwrap().eq("MestraRemote")
 }
 
 #[inline]
@@ -1277,6 +1285,12 @@ pub fn get_custom_rendezvous_server(custom: String) -> String {
 
 #[inline]
 pub fn get_api_server(api: String, custom: String) -> String {
+    // Mestra Remote: there is no web console, no heartbeat, no audit post and no strategy push, whatever the options say.
+    // Everything that talks to an API server asks here, and gets nothing.
+    if true {
+        let _ = (api, custom);
+        return "".to_owned();
+    }
     if Config::no_register_device() {
         return "".to_owned();
     }
@@ -1317,7 +1331,8 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://admin.rustdesk.com".to_owned()
+    // Mestra Remote: no web console, no account, no address book.
+    String::new()
 }
 
 #[inline]
@@ -2285,7 +2300,7 @@ pub fn check_process(arg: &str, mut same_uid: bool) -> bool {
         if same_uid && p.user_id() != my_uid {
             continue;
         }
-        // on mac, p.cmd() get "/Applications/RustDesk.app/Contents/MacOS/RustDesk", "XPC_SERVICE_NAME=com.carriez.RustDesk_server"
+        // on mac, p.cmd() get "/Applications/MestraRemote.app/Contents/MacOS/MestraRemote", "XPC_SERVICE_NAME=com.carriez.Mestra Remote_server"
         let parg = if p.cmd().len() <= 1 { "" } else { &p.cmd()[1] };
         if arg.is_empty() {
             if !parg.starts_with("--") {
@@ -2515,83 +2530,12 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+/// Mestra Remote: the host's settings come from one place, the Mestra-signed `host.conf` (`crate::mestra::init`). RustDesk's
+/// `custom.txt` (signed by RustDesk's key) is gone, so no outside party can set options. Called at start-up by
+/// every entry point that used to load the custom client; it must run before anything reads a server or an id.
 pub fn load_custom_client() {
-    #[cfg(debug_assertions)]
-    if let Ok(data) = std::fs::read_to_string("./custom.txt") {
-        read_custom_client(data.trim());
-        return;
-    }
-    let Some(path) = std::env::current_exe().map_or(None, |x| x.parent().map(|x| x.to_path_buf()))
-    else {
-        return;
-    };
-    #[cfg(target_os = "macos")]
-    let path = path.join("../Resources");
-    let path = path.join("custom.txt");
-    if path.is_file() {
-        let Ok(data) = std::fs::read_to_string(&path) else {
-            log::error!("Failed to read custom client config");
-            return;
-        };
-        read_custom_client(&data.trim());
-    }
-}
-
-fn read_custom_client_advanced_settings(
-    settings: serde_json::Value,
-    map_display_settings: &HashMap<String, &&str>,
-    map_local_settings: &HashMap<String, &&str>,
-    map_settings: &HashMap<String, &&str>,
-    map_buildin_settings: &HashMap<String, &&str>,
-    is_override: bool,
-) {
-    let mut display_settings = if is_override {
-        config::OVERWRITE_DISPLAY_SETTINGS.write().unwrap()
-    } else {
-        config::DEFAULT_DISPLAY_SETTINGS.write().unwrap()
-    };
-    let mut local_settings = if is_override {
-        config::OVERWRITE_LOCAL_SETTINGS.write().unwrap()
-    } else {
-        config::DEFAULT_LOCAL_SETTINGS.write().unwrap()
-    };
-    let mut server_settings = if is_override {
-        config::OVERWRITE_SETTINGS.write().unwrap()
-    } else {
-        config::DEFAULT_SETTINGS.write().unwrap()
-    };
-    let mut buildin_settings = config::BUILTIN_SETTINGS.write().unwrap();
-
-    if let Some(settings) = settings.as_object() {
-        for (k, v) in settings {
-            let Some(v) = v.as_str() else {
-                continue;
-            };
-            if let Some(k2) = map_display_settings.get(k) {
-                display_settings.insert(k2.to_string(), v.to_owned());
-            } else if let Some(k2) = map_local_settings.get(k) {
-                local_settings.insert(k2.to_string(), v.to_owned());
-            } else if let Some(k2) = map_settings.get(k) {
-                server_settings.insert(k2.to_string(), v.to_owned());
-            } else if let Some(k2) = map_buildin_settings.get(k) {
-                buildin_settings.insert(k2.to_string(), v.to_owned());
-            } else {
-                let k2 = k.replace("_", "-");
-                let k = k2.replace("-", "_");
-                // display
-                display_settings.insert(k.clone(), v.to_owned());
-                display_settings.insert(k2.clone(), v.to_owned());
-                // local
-                local_settings.insert(k.clone(), v.to_owned());
-                local_settings.insert(k2.clone(), v.to_owned());
-                // server
-                server_settings.insert(k.clone(), v.to_owned());
-                server_settings.insert(k2.clone(), v.to_owned());
-                // buildin
-                buildin_settings.insert(k.clone(), v.to_owned());
-                buildin_settings.insert(k2.clone(), v.to_owned());
-            }
-        }
+    if let Err(e) = crate::mestra::init() {
+        log::error!("mestra remote: not serving: {}", e);
     }
 }
 
@@ -2611,79 +2555,6 @@ pub fn get_dst_align_rgba() -> usize {
 #[cfg(not(target_os = "macos"))]
 pub fn get_dst_align_rgba() -> usize {
     1
-}
-
-pub fn read_custom_client(config: &str) {
-    let Ok(data) = decode64(config) else {
-        log::error!("Failed to decode custom client config");
-        return;
-    };
-    const KEY: &str = "5Qbwsde3unUcJBtrx9ZkvUmwFNoExHzpryHuPUdqlWM=";
-    let Some(pk) = get_rs_pk(KEY) else {
-        log::error!("Failed to parse public key of custom client");
-        return;
-    };
-    let Ok(data) = sign::verify(&data, &pk) else {
-        log::error!("Failed to dec custom client config");
-        return;
-    };
-    let Ok(mut data) =
-        serde_json::from_slice::<std::collections::HashMap<String, serde_json::Value>>(&data)
-    else {
-        log::error!("Failed to parse custom client config");
-        return;
-    };
-
-    if let Some(app_name) = data.remove("app-name") {
-        if let Some(app_name) = app_name.as_str() {
-            *config::APP_NAME.write().unwrap() = app_name.to_owned();
-        }
-    }
-
-    let mut map_display_settings = HashMap::new();
-    for s in keys::KEYS_DISPLAY_SETTINGS {
-        map_display_settings.insert(s.replace("_", "-"), s);
-    }
-    let mut map_local_settings = HashMap::new();
-    for s in keys::KEYS_LOCAL_SETTINGS {
-        map_local_settings.insert(s.replace("_", "-"), s);
-    }
-    let mut map_settings = HashMap::new();
-    for s in keys::KEYS_SETTINGS {
-        map_settings.insert(s.replace("_", "-"), s);
-    }
-    let mut buildin_settings = HashMap::new();
-    for s in keys::KEYS_BUILDIN_SETTINGS {
-        buildin_settings.insert(s.replace("_", "-"), s);
-    }
-    if let Some(default_settings) = data.remove("default-settings") {
-        read_custom_client_advanced_settings(
-            default_settings,
-            &map_display_settings,
-            &map_local_settings,
-            &map_settings,
-            &buildin_settings,
-            false,
-        );
-    }
-    if let Some(overwrite_settings) = data.remove("override-settings") {
-        read_custom_client_advanced_settings(
-            overwrite_settings,
-            &map_display_settings,
-            &map_local_settings,
-            &map_settings,
-            &buildin_settings,
-            true,
-        );
-    }
-    for (k, v) in data {
-        if let Some(v) = v.as_str() {
-            config::HARD_SETTINGS
-                .write()
-                .unwrap()
-                .insert(k, v.to_owned());
-        };
-    }
 }
 
 #[inline]
@@ -2716,7 +2587,7 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn is_custom_client() -> bool {
-    get_app_name() != "RustDesk"
+    get_app_name() != "MestraRemote"
 }
 
 pub fn verify_login(_raw: &str, _id: &str) -> bool {
@@ -2809,6 +2680,11 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
 }
 
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
+    // Mestra Remote: a relay-only host never offers its IPv6 address, and it has no STUN servers to ask: `select_ok` below
+    // panics on an empty list, which aborted the host about a second after every start.
+    if config::use_ws() {
+        return None;
+    }
     {
         // One look and one claim of the minute, under one lock: two connections arriving
         // together would otherwise both find it over and both probe.

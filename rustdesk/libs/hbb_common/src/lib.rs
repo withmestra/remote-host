@@ -33,6 +33,7 @@ pub use rand;
 pub use regex;
 pub use sodiumoxide;
 pub use tokio_socks;
+pub use tokio_tungstenite;
 pub use tokio_socks::IntoTargetAddr;
 pub use tokio_socks::TargetAddr;
 pub mod password_security;
@@ -508,15 +509,15 @@ pub const VER_TYPE_RUSTDESK_CLIENT: &str = "rustdesk-client";
 pub const VER_TYPE_RUSTDESK_SERVER: &str = "rustdesk-server";
 
 pub fn version_check_request(typ: String) -> (VersionCheckRequest, String) {
-    const URL: &str = "https://api.rustdesk.com/version/latest";
+    // Mestra Remote: no update check and no telemetry; the Mestra Player delivers new builds.
+    const URL: &str = "";
 
     use sysinfo::System;
     let system = System::new();
     let os = system.distribution_id();
     let os_version = system.os_version().unwrap_or_default();
     let arch = std::env::consts::ARCH.to_string();
-    #[allow(deprecated)]
-    let device_id = fingerprint::get_fingerprint(None, None);
+    let device_id = Vec::new();
     (
         VersionCheckRequest {
             os,

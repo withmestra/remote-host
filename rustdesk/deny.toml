@@ -1,0 +1,47 @@
+# cargo deny check licenses sources   (run in rustdesk/, on the build host)
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[licenses]
+allow = [
+  "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "0BSD",
+  "Unlicense", "CC0-1.0", "BSL-1.0", "X11", "IJG", "MPL-2.0", "CDLA-Permissive-2.0", "Unicode-DFS-2016", "Unicode-3.0",
+  "AGPL-3.0-only", "AGPL-3.0-or-later",
+]
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = [
+  "https://github.com/bjornsnoen/x11-rs",
+  "https://github.com/clslaid/cacao",
+  "https://github.com/clslaid/x11-clipboard",
+  "https://github.com/madsmtm/core-foundation-rs.git",
+  "https://github.com/rustdesk-org/The-Fat-Controller",
+  "https://github.com/rustdesk-org/android-wakelock",
+  "https://github.com/rustdesk-org/arboard",
+  "https://github.com/rustdesk-org/clipboard-master",
+  "https://github.com/rustdesk-org/confy",
+  "https://github.com/rustdesk-org/cpal",
+  "https://github.com/rustdesk-org/evdev",
+  "https://github.com/rustdesk-org/fuser",
+  "https://github.com/rustdesk-org/kcp-sys",
+  "https://github.com/rustdesk-org/keepawake-rs",
+  "https://github.com/rustdesk-org/machine-uid",
+  "https://github.com/rustdesk-org/magnum-opus",
+  "https://github.com/rustdesk-org/netdev",
+  "https://github.com/rustdesk-org/nokhwa.git",
+  "https://github.com/rustdesk-org/parity-tokio-ipc",
+  "https://github.com/rustdesk-org/pulsectl",
+  "https://github.com/rustdesk-org/rdev",
+  "https://github.com/rustdesk-org/rust-sciter",
+  "https://github.com/rustdesk-org/sysinfo",
+  "https://github.com/rustdesk-org/tao",
+  "https://github.com/rustdesk-org/tokio-socks",
+  "https://github.com/rustdesk-org/tokio-tungstenite",
+  "https://github.com/rustdesk-org/tungstenite-rs",
+  "https://github.com/rustdesk-org/wallpaper.rs",
+  "https://github.com/rustdesk-org/webrtc",
+  "https://github.com/rustdesk-org/wezterm",
+  "https://github.com/tauri-apps/tray-icon",
+  "https://github.com/yury/cidre.git",
+]

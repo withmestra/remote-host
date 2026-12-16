@@ -658,7 +658,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     );
     let client_record = video_qos.record();
     drop(video_qos);
-    let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
+    let (mut encoder, encoder_cfg, codec_format, encoded_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
         quality,
@@ -671,13 +671,14 @@ fn run(vs: VideoService) -> ResultType<()> {
         Ok(result) => result,
         Err(err) => {
             log::error!("Failed to create encoder: {err:?}, fallback to VP9");
-            Encoder::set_fallback(&EncoderCfg::VPX(VpxEncoderConfig {
+            let vp9 = EncoderCfg::VPX(VpxEncoderConfig {
                 width: c.width as _,
                 height: c.height as _,
                 quality,
                 codec: VpxVideoCodecId::VP9,
                 keyframe_interval: None,
-            }));
+            });
+            scrap::h264::settle(&vp9, c.width, c.height);
             setup_encoder(
                 &c,
                 sp.name(),
@@ -715,6 +716,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     }
 
     let mut frame_controller = VideoFrameController::new(display_idx);
+    let mut viewers = HashSet::new();
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
@@ -729,6 +731,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut would_block_count = 0u32;
     let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
+    let mut changes = scrap::h264::still::Changes::default();
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
@@ -739,7 +742,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let capture_height = c.height;
     let mut static_refresh = static_refresh::StaticRefresh::new(
         vs.source,
-        codec_format,
+        encoded_format,
         &encoder_cfg,
         &sp,
         &recorder,
@@ -767,11 +770,22 @@ fn run(vs: VideoService) -> ResultType<()> {
         if sp.is_option_true(OPTION_REFRESH)
             && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
         {
+            let mut display_changed = false;
             if vs.source.is_monitor() {
-                let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
+                display_changed =
+                    try_broadcast_display_changed(&sp, display_idx, &c, true).is_err();
             }
-            log::info!("switch to refresh");
-            bail!("SWITCH");
+            // A viewer that lost its picture needs a key frame, not a new encoder: opening one costs a hardware encoder about
+            // 100 ms. Anything else (no picture yet, another display size, another codec) still starts again.
+            if display_changed || yuv.is_empty() || !encoder.request_keyframe() {
+                log::info!("switch to refresh");
+                bail!("SWITCH");
+            }
+            log::info!("key frame for refresh");
+            sp.set_option_bool(OPTION_REFRESH, false);
+            // On a still screen the last picture is fed again until the key frame is out, then sharpened like any other.
+            repeat_encode_counter = 0;
+            static_refresh.restart();
         }
         if codec_format != Encoder::negotiated_codec() {
             log::info!(
@@ -871,7 +885,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
-                    static_refresh.on_frame(&frame);
+                    let change = static_refresh::look(&mut changes, &frame, &encoder.yuvfmt());
+                    static_refresh.on_frame(&frame, change);
                     let result = handle_one_frame(
                         display_idx,
                         &sp,
@@ -885,7 +900,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
-                    static_refresh.on_frame_encoded(&result);
+                    static_refresh.on_frame_encoded(&result, encoder.bitrate());
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
                 }
@@ -934,11 +949,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
-                if !encoder.latency_free() && yuv.len() > 0 {
+                if !encoder.latency_free() && yuv.len() > 0 && static_refresh.may_resend() {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
+                        let result = handle_one_frame(
                             display_idx,
                             &sp,
                             EncodeInput::YUV(&yuv),
@@ -950,10 +965,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
-                        )?
-                        .send_conn_ids;
-                        static_refresh.on_encoded(!send_conn_ids.is_empty());
-                        frame_controller.set_send(now, send_conn_ids);
+                        )?;
+                        static_refresh.on_resent(&result, encoder.bitrate());
+                        frame_controller.set_send(now, result.send_conn_ids);
                         send_counter += 1;
                     }
                 }
@@ -1024,6 +1038,20 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        // Mestra Remote: wait here, before the next capture, while a viewer's link is still busy with earlier pictures. What is captured
+        // then is the newest one. Within the same limit as the wait above.
+        if !frame_controller.send_conn_ids.is_empty() {
+            viewers = frame_controller.send_conn_ids.clone();
+        }
+        while sp.ok()
+            && !crate::mestra::pace::has_room(&viewers)
+            && wait_begin.elapsed().as_millis() < timeout_millis as _
+        {
+            if vs.source.is_monitor() {
+                check_privacy_mode_changed(&sp, display_idx, &c)?;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
@@ -1080,7 +1108,8 @@ fn setup_encoder(
 ) -> ResultType<(
     Encoder,
     EncoderCfg,
-    CodecFormat,
+    CodecFormat, // what the sessions chose: a change of it restarts the service
+    CodecFormat, // what this display is encoded with
     bool,
     Arc<Mutex<Option<Recorder>>>,
 )> {
@@ -1092,12 +1121,12 @@ fn setup_encoder(
         last_portable_service_running,
         source,
     );
-    Encoder::set_fallback(&encoder_cfg);
+    let encoded_format = scrap::h264::settle(&encoder_cfg, c.width, c.height);
     let codec_format = Encoder::negotiated_codec();
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
     let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
-    Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
+    Ok((encoder, encoder_cfg, codec_format, encoded_format, use_i444, recorder))
 }
 
 fn get_encoder_config(
@@ -1130,6 +1159,13 @@ fn get_encoder_config(
                     feature,
                     keyframe_interval,
                 });
+            }
+            if negotiated_codec == CodecFormat::H264 {
+                if let Some(config) =
+                    scrap::h264::config_for(c.width, c.height, quality, keyframe_interval)
+                {
+                    return EncoderCfg::H264(config);
+                }
             }
             #[cfg(feature = "hwcodec")]
             if let Some(hw) = HwRamEncoder::try_get(negotiated_codec) {
@@ -1329,12 +1365,16 @@ fn handle_one_frame(
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut vpx_no_output = false;
+    let mut bytes = 0;
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
+        // The H.264 encoder has the picture and gives it with the next one. It counts these itself and fails after a few.
+        Ok(vf) if vf.union.is_none() => {}
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
+            bytes = static_refresh::h264_bytes(&vf);
             vf.display = display as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
@@ -1380,6 +1420,7 @@ fn handle_one_frame(
     Ok(static_refresh::FrameEncodeResult {
         send_conn_ids,
         vpx_no_output,
+        bytes,
     })
 }
 
@@ -1507,7 +1548,10 @@ fn check_qos(
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {
+            // Not under the lock: a driver may take seconds over it, and every connection needs the lock, to end too.
+            drop(video_qos);
             allow_err!(encoder.set_quality(*ratio));
+            video_qos = VIDEO_QOS.lock().unwrap();
             video_qos.store_bitrate(encoder.bitrate());
         } else {
             // Now only vaapi doesn't support changing quality
@@ -1607,6 +1651,15 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::refresh_allowed;
+
+    /// Setting up a capture needs a screen, so this only reads the code: a fallback decided here without `settle` would take H.264
+    /// from every display when one display's size is all that is wrong.
+    #[test]
+    fn a_fallback_is_settled_for_the_display_it_concerns() {
+        let source = include_str!("video_service.rs").split("\nmod tests").next().unwrap();
+        assert_eq!(source.matches("scrap::h264::settle(").count(), 2);
+        assert!(!source.contains("Encoder::set_fallback("));
+    }
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {

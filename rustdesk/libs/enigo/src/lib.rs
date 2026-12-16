@@ -59,6 +59,8 @@ extern crate objc;
 
 // TODO(dustin) use interior mutability not &mut self
 
+#[cfg(any(target_os = "windows", test))]
+mod absolute;
 #[cfg(target_os = "windows")]
 mod win;
 #[cfg(target_os = "windows")]

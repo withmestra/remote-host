@@ -1,10 +1,11 @@
 use super::{GenericService, VideoFrameController, VideoSource};
-use base::message_proto::Message;
+use base::message_proto::{video_frame, Message, VideoFrame};
 use hbb_common::{bail, ResultType};
 use scrap::{
     codec::{Encoder, EncoderCfg, BR_BALANCED, BR_BEST, BR_SPEED},
+    h264::still::{self, Change, Changes, Plane},
     record::Recorder,
-    CodecFormat, EncodeInput,
+    CodecFormat, EncodeInput, EncodeYuvFormat, Pixfmt,
 };
 use std::{
     collections::HashSet,
@@ -25,6 +26,7 @@ enum HardwareBackend {
     Vaapi,
     VideoToolbox,
     MediaCodec,
+    MediaFoundation,
     Other,
 }
 
@@ -46,6 +48,8 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
         // The capture loop already repeats ten frames to drain VideoToolbox latency.
         (CodecFormat::H265, VideoToolbox) => (90, 90, 50, 90), // Original: (230, 90, 50, 90)
         (CodecFormat::H264, MediaCodec) => (50, 20, 20, 10),
+        // An upper bound: `still` usually ends them sooner.
+        (CodecFormat::H264, MediaFoundation) => return scrap::h264::still::MAX_REPEATS,
         (CodecFormat::H265, MediaCodec) => (90, 20, 20, 20),
         (CodecFormat::H264, _) => (90, 60, 60, 30),
         (CodecFormat::H265, _) => (90, 60, 60, 30),
@@ -62,10 +66,36 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
     }
 }
 
+/// How much of the screen this frame changes. A texture can't be looked into, so it counts as a large change.
+pub(super) fn look(changes: &mut Changes, frame: &EncodeInput, f: &EncodeYuvFormat) -> Change {
+    let EncodeInput::YUV(picture) = frame else {
+        return Change::Large;
+    };
+    // A block's bytes across and rows down. Both colours of NV12 are in one plane, so a row of them is as wide as the brightness's.
+    let plane = |offset, i: usize, wide, high| Plane { offset, stride: f.stride[i], wide, high };
+    let (b, half) = (still::BLOCK, still::BLOCK / 2);
+    let planes = match f.pixfmt {
+        Pixfmt::NV12 => vec![plane(0, 0, b, b), plane(f.u, 1, b, half)],
+        Pixfmt::I420 => vec![plane(0, 0, b, b), plane(f.u, 1, half, half), plane(f.v, 2, half, half)],
+        Pixfmt::I444 => vec![plane(0, 0, b, b), plane(f.u, 1, b, b), plane(f.v, 2, b, b)],
+        _ => return Change::Large,
+    };
+    changes.look(picture, &planes, f.w, f.h, Instant::now())
+}
+
 #[derive(Debug)]
 pub(super) struct FrameEncodeResult {
     pub(super) send_conn_ids: HashSet<i32>,
     pub(super) vpx_no_output: bool,
+    /// Of H.264 only.
+    pub(super) bytes: usize,
+}
+
+pub(super) fn h264_bytes(vf: &VideoFrame) -> usize {
+    match &vf.union {
+        Some(video_frame::Union::H264s(v)) => v.frames.iter().map(|f| f.data.len()).sum(),
+        _ => 0,
+    }
 }
 
 pub(super) struct StaticRefresh<'a> {
@@ -85,6 +115,11 @@ pub(super) struct StaticRefresh<'a> {
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
+    /// Only small changes since the sharpening last started from the beginning.
+    small: bool,
+    still: scrap::h264::still::Still,
+    /// A small change whose own frame has not been sent yet.
+    just_small: bool,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
 }
@@ -101,6 +136,7 @@ impl<'a> StaticRefresh<'a> {
         height: usize,
     ) -> Self {
         let hardware_backend = match encoder_config {
+            EncoderCfg::H264(_) => HardwareBackend::MediaFoundation,
             #[cfg(feature = "hwcodec")]
             EncoderCfg::HWRAM(config) => match config.name.as_str() {
                 "h264_nvenc" | "hevc_nvenc" => HardwareBackend::Nvenc,
@@ -138,15 +174,58 @@ impl<'a> StaticRefresh<'a> {
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
+            small: false,
+            still: Default::default(),
+            just_small: false,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
         }
     }
 
-    pub(super) fn on_frame(&mut self, _frame: &EncodeInput) {
+    /// The picture must be sent and sharpened again although the screen has not changed.
+    pub(super) fn restart(&mut self) {
         self.repeat_output_counter = 0;
         self.repeat_output_limit = 0;
         self.repeat_no_outputs = 0;
+        self.small = false;
+        self.just_small = false;
+        self.still.again();
+    }
+
+    /// The sharpening goes on where it was, with a few more repeats if it was over: a clock must not start it again every second.
+    fn small_change(&mut self) {
+        self.small = true;
+        self.just_small = true;
+        self.leave_at_least(still::SMALL_REPEATS);
+        self.repeat_no_outputs = 0;
+        self.still.again();
+    }
+
+    fn leave_at_least(&mut self, repeats: usize) {
+        self.repeat_output_counter = self.repeat_output_counter.min(self.repeat_output_limit.saturating_sub(repeats));
+    }
+
+    /// Whether the capture loop may feed the last picture again for what the encoder still owes. After a small change those repeats are of
+    /// the same few.
+    pub(super) fn may_resend(&self) -> bool {
+        !self.small || self.repeat_output_limit == 0 || self.repeat_output_counter < self.repeat_output_limit
+    }
+
+    /// The capture loop did.
+    pub(super) fn on_resent(&mut self, result: &FrameEncodeResult, kbps: u32) {
+        self.on_encoded(!result.send_conn_ids.is_empty());
+        self.still.sent(result.bytes, kbps);
+        if self.small && !result.send_conn_ids.is_empty() {
+            self.repeat_output_counter += 1;
+        }
+    }
+
+    pub(super) fn on_frame(&mut self, _frame: &EncodeInput, change: Change) {
+        match change {
+            Change::Large => self.restart(),
+            Change::Small => self.small_change(),
+            Change::None => {}
+        }
         self.source_ready = false;
         #[cfg(all(windows, feature = "vram"))]
         {
@@ -155,7 +234,12 @@ impl<'a> StaticRefresh<'a> {
         }
     }
 
-    pub(super) fn on_frame_encoded(&mut self, result: &FrameEncodeResult) {
+    pub(super) fn on_frame_encoded(&mut self, result: &FrameEncodeResult, kbps: u32) {
+        self.still.sent(result.bytes, kbps);
+        // Now that its own frame counts too: the few repeats must come after the encoder has made up for what it spent.
+        if std::mem::take(&mut self.just_small) {
+            self.leave_at_least((still::SMALL_REPEATS + self.still.owed(kbps)).min(still::MAX_REPEATS));
+        }
         // VP8/VP9 rate control may drop a frame without an encoding error.
         // The latest input is still cached, so allow repeats even without output;
         // otherwise the final update may never be sent once capture becomes idle.
@@ -209,7 +293,9 @@ impl<'a> StaticRefresh<'a> {
                 let elapsed = self.last_encode.elapsed();
                 #[cfg(test)]
                 let elapsed = self.elapsed_since_encode;
-                let interval = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
+                let interval = if self.hardware_backend == HardwareBackend::MediaFoundation {
+                    scrap::h264::still::INTERVAL.max(spf)
+                } else if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
                     || (self.repeat_output_counter == 0 && self.repeat_no_outputs == 0)
                 {
                     INITIAL_REPEAT_INTERVAL.max(spf)
@@ -254,6 +340,12 @@ impl<'a> StaticRefresh<'a> {
                 }
                 Ok(vf) => vf,
                 Err(error) => {
+                    if error.to_string() == scrap::codec::ENCODE_NEED_SWITCH {
+                        // For good: as the capture loop does, or the picture stays soft until something moves.
+                        encoder.disable();
+                        hbb_common::log::error!("switch due to encoder need switch on a still screen");
+                        bail!("SWITCH");
+                    }
                     self.repeat_no_outputs += 1;
                     self.repeat_failures += 1;
                     if error.is::<scrap::VpxNoOutput>() {
@@ -275,6 +367,11 @@ impl<'a> StaticRefresh<'a> {
             };
             self.repeat_output_counter += 1;
             self.repeat_failures = 0;
+            if self.hardware_backend == HardwareBackend::MediaFoundation {
+                if self.still.finished(h264_bytes(&vf), encoder.bitrate()) {
+                    self.repeat_output_counter = self.repeat_output_limit;
+                }
+            }
             vf.display = self.display_idx as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
@@ -295,7 +392,6 @@ impl<'a> StaticRefresh<'a> {
 mod tests {
     use super::*;
     use crate::server::{connection::ConnInner, service::Service};
-    use base::message_proto::VideoFrame;
     use hbb_common::tokio::sync::mpsc;
     use scrap::{
         codec::{EncoderApi, EncoderCfg, BR_BALANCED},
@@ -367,7 +463,7 @@ mod tests {
         }
 
         fn bitrate(&self) -> u32 {
-            0
+            1000
         }
 
         fn support_changing_quality(&self) -> bool {
@@ -424,7 +520,7 @@ mod tests {
         );
         let calls = Rc::new(Cell::new(0));
         let spf = Duration::from_millis(100);
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         let limit = max_repeat_frames(CodecFormat::VP9, BR_BALANCED, HardwareBackend::Other);
         for _ in 0..limit {
@@ -437,11 +533,153 @@ mod tests {
         attempt(&mut refresh, &calls, &[1], spf);
         assert_eq!(calls.get(), limit);
 
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         refresh.elapsed_since_encode = Duration::from_secs(1);
         attempt(&mut refresh, &calls, &[1], spf);
         assert_eq!(calls.get(), limit + 1);
+    }
+
+    #[test]
+    fn media_foundation_repeats_slowly_and_stops_when_nothing_is_added() {
+        let sp = GenericService::new("static-refresh-mf-test".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::H264,
+            &sp,
+            &recorder,
+            0,
+            1,
+            1,
+        );
+        refresh.hardware_backend = HardwareBackend::MediaFoundation;
+        let calls = Rc::new(Cell::new(0));
+        let spf = Duration::from_millis(10);
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
+        refresh.on_encoded(true);
+        for (elapsed_ms, expected) in [(99, 0), (100, 1), (99, 1), (100, 2), (100, 3), (60_000, 3)] {
+            refresh.elapsed_since_encode = Duration::from_millis(elapsed_ms);
+            attempt(&mut refresh, &calls, &[1], spf);
+            assert_eq!(calls.get(), expected);
+        }
+        // A key frame for a viewer that lost its picture is sharpened again.
+        refresh.restart();
+        refresh.elapsed_since_encode = Duration::from_millis(100);
+        attempt(&mut refresh, &calls, &[1], spf);
+        assert_eq!(calls.get(), 4);
+        // After a large frame the encoder saves, and its small frames say nothing yet: ten frames' worth to make up for, then three.
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
+        refresh.on_frame_encoded(&FrameEncodeResult { send_conn_ids: HashSet::from([1]), vpx_no_output: false, bytes: 42_000 }, 1000);
+        assert_eq!(repeats(&mut refresh), 12);
+    }
+
+    /// How often the picture is fed again until that stops.
+    fn repeats(refresh: &mut StaticRefresh<'_>) -> usize {
+        let calls = Rc::new(Cell::new(0));
+        for _ in 0..1000 {
+            refresh.elapsed_since_encode = Duration::from_secs(1);
+            attempt(refresh, &calls, &[1], Duration::from_millis(33));
+        }
+        calls.get()
+    }
+
+    #[test]
+    fn a_small_change_never_restarts_the_sharpening() {
+        let sp = GenericService::new("static-refresh-small-test".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::H264,
+            &sp,
+            &recorder,
+            0,
+            1,
+            1,
+        );
+        let change = |refresh: &mut StaticRefresh<'_>, change| {
+            refresh.on_frame(&EncodeInput::YUV(&[1]), change);
+            refresh.on_encoded(true);
+        };
+        let limit = max_repeat_frames(CodecFormat::H264, BR_BALANCED, HardwareBackend::Other);
+        let calls = Rc::new(Cell::new(0));
+        // A clock ticks all through the first run, which goes on where it was.
+        change(&mut refresh, Change::Large);
+        for n in 1..=limit - 10 {
+            refresh.elapsed_since_encode = Duration::from_secs(1);
+            attempt(&mut refresh, &calls, &[1], Duration::from_millis(33));
+            assert_eq!(calls.get(), n);
+            if n % 7 == 0 {
+                change(&mut refresh, Change::Small);
+            }
+        }
+        assert_eq!(repeats(&mut refresh), 10);
+        // From then on each tick gets three, and the same picture again gets none.
+        for _ in 0..100 {
+            change(&mut refresh, Change::Small);
+            assert_eq!(repeats(&mut refresh), 3);
+            change(&mut refresh, Change::None);
+            assert_eq!(repeats(&mut refresh), 0);
+        }
+        // An encoder that still has to save first gets that many more, whether it spent on what came before or on the change itself.
+        let sent = |refresh: &mut StaticRefresh<'_>, change, bytes| {
+            refresh.on_frame(&EncodeInput::YUV(&[1]), change);
+            refresh.on_frame_encoded(&FrameEncodeResult { send_conn_ids: HashSet::from([1]), vpx_no_output: false, bytes }, 1000);
+        };
+        sent(&mut refresh, Change::Small, 42_000);
+        assert_eq!(repeats(&mut refresh), 3 + 10);
+        refresh.still = Default::default();
+        sent(&mut refresh, Change::None, 42_000);
+        assert_eq!(repeats(&mut refresh), 0, "the same picture again gets none whatever it cost");
+        refresh.still = Default::default();
+        sent(&mut refresh, Change::None, 42_000);
+        sent(&mut refresh, Change::Small, 0);
+        assert_eq!(repeats(&mut refresh), 3 + 9);
+        // Forty at most.
+        for _ in 0..100 {
+            sent(&mut refresh, Change::None, 42_000);
+        }
+        sent(&mut refresh, Change::Small, 0);
+        assert_eq!(repeats(&mut refresh), 40);
+        refresh.still = Default::default();
+        // What the capture loop feeds again for the encoder is of the same three.
+        change(&mut refresh, Change::Small);
+        for _ in 0..3 {
+            assert!(refresh.may_resend());
+            refresh.on_resent(&FrameEncodeResult { send_conn_ids: HashSet::from([1]), vpx_no_output: false, bytes: 0 }, 1000);
+        }
+        assert!(!refresh.may_resend());
+        assert_eq!(repeats(&mut refresh), 0);
+        // A large change, and a viewer that lost its picture, get all of it again.
+        change(&mut refresh, Change::Large);
+        assert!(refresh.may_resend());
+        assert_eq!(repeats(&mut refresh), limit);
+        assert!(refresh.may_resend());
+        change(&mut refresh, Change::Small);
+        refresh.restart();
+        assert_eq!(repeats(&mut refresh), limit);
+    }
+
+    #[test]
+    fn a_frame_is_compared_in_every_format_an_encoder_takes() {
+        let (w, h) = (128, 128); // 64 blocks: four are large
+        for (pixfmt, stride, u, v, len) in [
+            (Pixfmt::NV12, vec![w, w], w * h, 0, w * h * 3 / 2),
+            (Pixfmt::I420, vec![w, w / 2, w / 2], w * h, w * h * 5 / 4, w * h * 3 / 2),
+            (Pixfmt::I444, vec![w, w, w], w * h, w * h * 2, w * h * 3),
+        ] {
+            let f = EncodeYuvFormat { pixfmt, w, h, stride, u, v };
+            let mut picture = vec![0; len];
+            let mut changes = Changes::default();
+            let mut seen = |p: &[u8]| look(&mut changes, &EncodeInput::YUV(p), &f);
+            assert_eq!((seen(&picture), seen(&picture)), (Change::Large, Change::None));
+            picture[len - 1] = 1;
+            assert_eq!(seen(&picture), Change::Small);
+            picture[..w * 64].fill(1);
+            assert_eq!(seen(&picture), Change::Large);
+            let texture = EncodeInput::Texture((std::ptr::null_mut(), 0));
+            assert_eq!(look(&mut changes, &texture, &f), Change::Large);
+        }
     }
 
     #[test]
@@ -458,7 +696,7 @@ mod tests {
             1,
         );
         let calls = Rc::new(Cell::new(0));
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(10));
         assert_eq!(calls.get(), 0);
@@ -486,7 +724,7 @@ mod tests {
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(50));
         assert_eq!(calls.get(), 3);
 
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         refresh.elapsed_since_encode = Duration::from_millis(50);
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(10));
@@ -527,7 +765,7 @@ mod tests {
         // Deliberately not a D3D resource: neither hook may dereference it.
         let texture = std::ptr::NonNull::<u8>::dangling().as_ptr() as _;
         for _ in 0..60 {
-            refresh.on_frame(&EncodeInput::Texture((texture, 0)));
+            refresh.on_frame(&EncodeInput::Texture((texture, 0)), Change::Large);
         }
         refresh.on_encoded(true);
         refresh.elapsed_since_encode = Duration::from_secs(1);
@@ -539,7 +777,7 @@ mod tests {
             EncodeInput::Texture((texture, 90)),
             EncodeInput::Texture((std::ptr::null_mut(), 0)),
         ] {
-            refresh.on_frame(&frame);
+            refresh.on_frame(&frame, Change::Large);
             refresh.on_encoded(true);
             refresh.elapsed_since_encode = Duration::from_secs(1);
             attempt(&mut refresh, &calls, &[], Duration::from_millis(16));
@@ -558,7 +796,7 @@ mod tests {
             (VideoSource::Monitor, CodecFormat::VP9, &[][..]),
         ] {
             let mut refresh = new_refresh(source, codec_format, &sp, &recorder, 0, 1, 1);
-            refresh.on_frame(&EncodeInput::YUV(yuv));
+            refresh.on_frame(&EncodeInput::YUV(yuv), Change::Large);
             refresh.on_encoded(true);
             refresh.elapsed_since_encode = Duration::from_secs(60);
             attempt(&mut refresh, &calls, yuv, Duration::from_millis(100));
@@ -577,7 +815,7 @@ mod tests {
         let mut encoder = Encoder {
             codec: Box::new(CountingEncoder(Rc::new(Cell::new(0)))),
         };
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         for _ in 0..=expected {
             refresh.elapsed_since_encode = Duration::from_secs(1);
@@ -625,7 +863,7 @@ mod tests {
             (true, BR_BEST, 20, 60),
         ] {
             if new_frame {
-                refresh.on_frame(&EncodeInput::YUV(&[1]));
+                refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
                 refresh.on_encoded(true);
             }
             for _ in 0..attempts {

@@ -1,5 +1,6 @@
 use super::{tests::new_refresh, *};
 use crate::server::{connection::ConnInner, service::Service};
+use crate::video_service::{check_qos, VIDEO_QOS};
 use base::message_proto::VideoFrame;
 use hbb_common::tokio::sync::mpsc;
 use scrap::{
@@ -14,12 +15,14 @@ enum Outcome {
     Empty,
     Dropped,
     Error,
+    Switch,
 }
 
 struct State {
     outcomes: VecDeque<Outcome>,
     calls: usize,
     disabled: usize,
+    qos_lock_free: bool,
     inputs: Vec<Vec<u8>>,
 }
 
@@ -44,6 +47,7 @@ impl EncoderApi for ScriptedEncoder {
             Outcome::Empty => Ok(VideoFrame::new()),
             Outcome::Dropped => Err(scrap::VpxNoOutput.into()),
             Outcome::Error => bail!("injected encoding error"),
+            Outcome::Switch => bail!(scrap::codec::ENCODE_NEED_SWITCH),
         }
     }
     fn yuvfmt(&self) -> EncodeYuvFormat {
@@ -53,14 +57,22 @@ impl EncoderApi for ScriptedEncoder {
     fn input_texture(&self) -> bool {
         false
     }
+    /// A driver that takes its time. Meanwhile a connection, which may be ending, needs the QoS lock. The limit is only for a
+    /// failing test.
     fn set_quality(&mut self, _: f32) -> ResultType<()> {
-        unreachable!()
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(VIDEO_QOS.lock().unwrap());
+            tx.send(()).ok();
+        });
+        self.0.borrow_mut().qos_lock_free = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        Ok(())
     }
     fn bitrate(&self) -> u32 {
         0
     }
     fn support_changing_quality(&self) -> bool {
-        false
+        true
     }
     fn latency_free(&self) -> bool {
         true
@@ -78,6 +90,7 @@ fn encoder(outcomes: &[Outcome]) -> (Encoder, Rc<RefCell<State>>) {
         outcomes: outcomes.iter().copied().collect(),
         calls: 0,
         disabled: 0,
+        qos_lock_free: false,
         inputs: Vec::new(),
     }));
     (
@@ -120,7 +133,7 @@ fn failures_pause_refresh_until_a_real_frame_succeeds() {
         1,
     );
     let (mut encoder, state) = encoder(&[Error, Error, Empty, Frame, Error, Error, Error, Frame]);
-    refresh.on_frame(&EncodeInput::YUV(&[1]));
+    refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
     refresh.on_encoded(true);
     attempt(&mut refresh, &mut encoder);
     refresh
@@ -152,7 +165,7 @@ fn failures_pause_refresh_until_a_real_frame_succeeds() {
     assert_eq!(rx.len(), 1);
     assert_eq!(state.borrow().disabled, 0);
 
-    refresh.on_frame(&EncodeInput::YUV(&[1]));
+    refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
     refresh.on_encoded(false);
     attempt(&mut refresh, &mut encoder);
     assert_eq!(
@@ -160,12 +173,38 @@ fn failures_pause_refresh_until_a_real_frame_succeeds() {
         7,
         "a failed real frame must not restart refresh"
     );
-    refresh.on_frame(&EncodeInput::YUV(&[1]));
+    refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
     refresh.on_encoded(true);
     attempt(&mut refresh, &mut encoder);
     assert_eq!(state.borrow().calls, 8);
     assert_eq!(rx.len(), 2);
     assert_eq!(state.borrow().disabled, 0);
+}
+
+#[test]
+fn no_connection_waits_for_a_driver_that_is_slow_to_take_a_bitrate() {
+    let (mut encoder, state) = encoder(&[]);
+    let mut ratio = -1.0; // not what it is, so it must be set
+    let record = VIDEO_QOS.lock().unwrap().record();
+    let (mut spf, mut sent, mut second) = (Duration::ZERO, 0, Instant::now());
+    check_qos(&mut encoder, &mut ratio, &mut spf, record, &mut sent, &mut second, "qos-lock-test").unwrap();
+    assert!(ratio > 0.0 && state.borrow().qos_lock_free);
+}
+
+/// Or the picture would stay soft on a dead encoder until something moved.
+#[test]
+fn an_encoder_that_fails_for_good_on_a_still_screen_is_left_at_once() {
+    let sp = GenericService::new("repeat-switch-test".to_owned(), false);
+    let recorder = Arc::new(Mutex::new(None));
+    let mut refresh = new_refresh(VideoSource::Monitor, CodecFormat::H264, &sp, &recorder, 0, 1, 1);
+    let (mut encoder, state) = encoder(&[Outcome::Switch]);
+    refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
+    refresh.on_encoded(true);
+    refresh.elapsed_since_encode = Duration::from_secs(1);
+    let mut controller = VideoFrameController::new(0);
+    let result = refresh.try_encode(&[1], Duration::from_millis(100), BR_BALANCED, Instant::now(), 0, &mut encoder, &mut controller);
+    assert_eq!(result.unwrap_err().to_string(), "SWITCH");
+    assert_eq!(state.borrow().disabled, 1);
 }
 
 #[test]
@@ -182,7 +221,7 @@ fn empty_outputs_exhaust_the_no_output_budget_without_disabling_the_encoder() {
         1,
     );
     let (mut encoder, state) = encoder(&[Outcome::Empty; 100]);
-    refresh.on_frame(&EncodeInput::YUV(&[1]));
+    refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
     refresh.on_encoded(true);
     for _ in 0..101 {
         attempt(&mut refresh, &mut encoder);
@@ -199,7 +238,7 @@ fn vpx_drops_exhaust_the_no_output_budget_without_disabling_the_encoder() {
         let mut refresh = new_refresh(VideoSource::Monitor, codec, &sp, &recorder, 0, 1, 1);
         let limit = MAX_REPEAT_NO_OUTPUTS;
         let (mut encoder, state) = encoder(&vec![Outcome::Dropped; limit]);
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         for _ in 0..=limit {
             attempt(&mut refresh, &mut encoder);
@@ -220,13 +259,13 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
         sp.on_subscribe(ConnInner::new(1, None, Some(tx)));
         let mut refresh = new_refresh(VideoSource::Monitor, codec, &sp, &recorder, 0, 1, 1);
         let (mut encoder, state) = encoder(&[Frame, Dropped, Dropped, Frame]);
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         attempt(&mut refresh, &mut encoder);
         assert!(rx.try_recv().unwrap().1.has_video_frame());
 
         let latest_yuv = [2];
-        refresh.on_frame(&EncodeInput::YUV(&latest_yuv));
+        refresh.on_frame(&EncodeInput::YUV(&latest_yuv), Change::Large);
         let mut normal_failures = 0;
         let mut first_frame = false;
         let mut encoder_warmed_up = false;
@@ -246,7 +285,7 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
         .unwrap();
         assert!(result.send_conn_ids.is_empty());
         assert!(result.vpx_no_output);
-        refresh.on_frame_encoded(&result);
+        refresh.on_frame_encoded(&result, 1000);
         assert_eq!(rx.len(), 0);
         for (elapsed_ms, expected_calls, expected_outputs) in
             [(99, 2, 0), (100, 3, 0), (100, 4, 1)]
@@ -285,7 +324,7 @@ fn captured_frame_errors_do_not_enable_repeat() {
     ] {
         let mut refresh = new_refresh(VideoSource::Monitor, codec, &sp, &recorder, 0, 1, 1);
         let (mut encoder, state) = encoder(&[outcome, Outcome::Frame]);
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         let mut normal_failures = 0;
         let mut first_frame = false;
         let mut encoder_warmed_up = false;
@@ -305,7 +344,7 @@ fn captured_frame_errors_do_not_enable_repeat() {
         .unwrap();
         assert!(result.send_conn_ids.is_empty());
         assert_eq!(result.vpx_no_output, vpx_no_output);
-        refresh.on_frame_encoded(&result);
+        refresh.on_frame_encoded(&result, 1000);
         attempt(&mut refresh, &mut encoder);
         assert_eq!(state.borrow().calls, 1, "{codec:?}");
         assert_eq!(state.borrow().disabled, 0);
@@ -325,7 +364,7 @@ fn unsuccessful_repeats_preserve_the_frame_budget() {
         outcomes.extend(vec![Outcome::Empty; 40]);
         outcomes.extend(vec![Outcome::Frame; limit + 1]);
         let (mut encoder, state) = encoder(&outcomes);
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         for _ in 0..80 {
             attempt(&mut refresh, &mut encoder);
@@ -367,7 +406,7 @@ fn repeat_intervals_are_codec_specific_after_the_first_attempt() {
         ] {
             let mut refresh = new_refresh(VideoSource::Monitor, codec, &sp, &recorder, 0, 1, 1);
             let (mut encoder, state) = encoder(&[first, Outcome::Frame]);
-            refresh.on_frame(&EncodeInput::YUV(&[1]));
+            refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
             refresh.on_encoded(true);
             for (elapsed_ms, expected_calls) in [
                 (first_interval_ms - 1, 0),
@@ -415,7 +454,7 @@ fn repeat_timing_uses_the_capture_loop_start() {
             1,
         );
         let (mut encoder, state) = encoder(&[first, Outcome::Frame]);
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         refresh.last_encode = clock_start;
         for (index, loop_start) in [
@@ -460,7 +499,7 @@ fn no_output_budget_is_cumulative_and_restarts_with_a_new_frame() {
         outcomes.push(Outcome::Empty);
         outcomes.push(Outcome::Frame);
         let (mut encoder, state) = encoder(&outcomes);
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         for _ in 0..111 {
             attempt(&mut refresh, &mut encoder);
@@ -468,7 +507,7 @@ fn no_output_budget_is_cumulative_and_restarts_with_a_new_frame() {
         assert_eq!(state.borrow().calls, 110, "{codec:?}");
         assert_eq!(state.borrow().disabled, 0);
 
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(false);
         attempt(&mut refresh, &mut encoder);
         assert_eq!(state.borrow().calls, 110);
@@ -494,7 +533,7 @@ fn repeat_error_limits_are_codec_specific() {
         let mut refresh = new_refresh(VideoSource::Monitor, codec, &sp, &recorder, 0, 1, 1);
         let limit = MAX_REPEAT_NO_OUTPUTS;
         let (mut encoder, state) = encoder(&vec![Outcome::Error; limit]);
-        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
         refresh.on_encoded(true);
         for _ in 0..=limit {
             attempt(&mut refresh, &mut encoder);
@@ -523,7 +562,7 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
     let mut outcomes = vec![Error, Error, Frame];
     outcomes.extend(vec![Error; normal_limit - 1]);
     let (mut encoder, state) = encoder(&outcomes);
-    refresh.on_frame(&EncodeInput::YUV(&[1]));
+    refresh.on_frame(&EncodeInput::YUV(&[1]), Change::Large);
     refresh.on_encoded(true);
     let mut normal_failures = 0;
     let mut first_frame = false;

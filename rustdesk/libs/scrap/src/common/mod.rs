@@ -40,6 +40,7 @@ cfg_if! {
 
 pub mod codec;
 pub mod convert;
+pub mod h264;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;
 #[cfg(feature = "mediacodec")]

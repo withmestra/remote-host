@@ -80,9 +80,6 @@ mod service;
 mod video_qos;
 pub mod video_service;
 
-#[cfg(all(target_os = "windows", feature = "flutter"))]
-pub mod printer_service;
-
 pub type Childs = Arc<Mutex<Vec<std::process::Child>>>;
 type ConnMap = HashMap<i32, ConnInner>;
 
@@ -130,6 +127,12 @@ pub fn new_for_test() -> ServerPtr {
     }))
 }
 
+/// Sends to one connection as a service does. False when it has gone.
+#[cfg(test)]
+pub fn send_for_test(server: &ServerPtr, id: i32, msg: Arc<Message>) -> bool {
+    server.write().unwrap().connections.get_mut(&id).map(|c| c.send(msg)).is_some()
+}
+
 pub fn new() -> ServerPtr {
     let mut server = Server {
         connections: HashMap::new(),
@@ -160,20 +163,6 @@ pub fn new() -> ServerPtr {
             }
             #[cfg(not(target_os = "linux"))]
             server.add_service(Box::new(input_service::new_window_focus()));
-        }
-    }
-    #[cfg(all(target_os = "windows", feature = "flutter"))]
-    {
-        match printer_service::init(&crate::get_app_name()) {
-            Ok(()) => {
-                log::info!("printer service initialized");
-                server.add_service(Box::new(printer_service::new(
-                    printer_service::NAME.to_owned(),
-                )));
-            }
-            Err(e) => {
-                log::error!("printer service init failed: {}", e);
-            }
         }
     }
     // Terminal service is created per connection, not globally
@@ -263,7 +252,12 @@ pub async fn create_tcp_connection(
 /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
 /// Separate so it can be raced against the connection's eviction.
 async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()> {
+    // Mestra Remote: the relay's `secure` flag is not trusted; a ticket is a bearer value and never crosses a clear stream.
+    let secure = true;
     let (sk, pk) = Config::get_key_pair();
+    if pk.len() != sign::PUBLICKEYBYTES || sk.len() != sign::SECRETKEYBYTES {
+        bail!("Handshake failed: no host key");
+    }
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
         sk_[..].copy_from_slice(&sk);
@@ -333,13 +327,13 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                 },
                             )?;
                         } else if pk.asymmetric_value.is_empty() {
-                            Config::set_key_confirmed(false);
-                            log::info!("Force to update pk");
+                            // Mestra Remote: a peer that declines the key exchange would continue in the clear.
+                            bail!("Handshake failed: peer did not offer a key");
                         } else {
                             bail!("Handshake failed: invalid public sign key length from peer");
                         }
                     } else {
-                        log::error!("Handshake failed: invalid message type");
+                        bail!("Handshake failed: invalid message type");
                     }
                 } else {
                     bail!("Handshake failed: invalid message format");
@@ -734,10 +728,12 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         wait_initial_config_sync().await;
         allow_err!(crate::trusted_devices::initialize());
-        #[cfg(target_os = "windows")]
-        crate::platform::try_kill_broker();
+        // Mestra Remote: no `try_kill_broker()` here. It ends RuntimeBroker_rustdesk.exe by name, which can only belong to a
+        // customer's own RustDesk: this host has no privacy mode and never starts one.
         #[cfg(feature = "hwcodec")]
         scrap::hwcodec::start_check_process();
+        // Starts the H.264 probe, so the answer is there before the first viewer.
+        scrap::h264::start(&crate::mestra::state_dir());
         crate::RendezvousMediator::start_all().await;
     } else {
         match crate::ipc::connect(1000, "").await {
@@ -1030,7 +1026,7 @@ mod windows_gui_startup_tests {
     fn windows_gui_survives_ipc_bind_failure() {
         if std::env::var_os(CHILD_TEST).is_some() {
             *hbb_common::config::APP_NAME.write().unwrap() =
-                format!("RustDesk-ipc-test-{}", std::process::id());
+                format!("MestraRemote-ipc-test-{}", std::process::id());
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

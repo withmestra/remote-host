@@ -14,6 +14,13 @@ pub enum Stream {
 }
 
 impl Stream {
+    /// See `WsFramedStream::give_up_when`. Only for a WebSocket, which is all Mestra Remote uses.
+    pub fn give_up_when(&mut self, told: tokio::sync::watch::Receiver<bool>) {
+        if let Stream::WebSocket(s) = self {
+            s.give_up_when(told);
+        }
+    }
+
     #[inline]
     pub fn set_send_timeout(&mut self, ms: u64) {
         match self {

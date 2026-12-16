@@ -1,0 +1,16 @@
+Mestra Remote includes modified software from the RustDesk project.
+Mestra is not affiliated with or endorsed by Purslane Tech Pte. Ltd.
+
+Upstream copyright notices are kept exactly as they appear in each source file (Purslane Tech Pte. Ltd. and other contributors).
+Modifications copyright Mestra Labs Pty Ltd, from 2026.
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public
+License, version 3, as published by the Free Software Foundation. It is distributed WITHOUT ANY WARRANTY; without even the
+implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. The full text is in `LICENCE`. You may copy, modify,
+distribute and reverse engineer this program under that licence; see `SOURCE-OFFER.md` for the source.
+
+Third-party components keep their own licences (MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0 and others). The list, with the
+licence found for each crate and what was done about the ones with none, is in `docs/dependencies-licences.md` of the source;
+the licence texts themselves are in `THIRD-PARTY-LICENCES.txt`, installed beside this file.
+Native libraries (libvpx, aom, libyuv, opus, mozjpeg, libsodium, zstd, KCP and parts of ring, FreeRDP and machine-uid) are linked into the
+program under their own permissive licences. This software is based in part on the work of the Independent JPEG Group.

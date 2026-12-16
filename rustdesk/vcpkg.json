@@ -48,40 +48,6 @@
     {
       "name": "libyuv",
       "host": false
-    },
-    {
-      "name": "mfx-dispatch",
-      "host": true,
-      "platform": "((x86 | x64) & (android | linux)) | (windows & !uwp)"
-    },
-    {
-      "name": "mfx-dispatch",
-      "host": false,
-      "platform": "((x86 | x64) & (android | linux)) | (windows & !uwp)"
-    },
-    {
-      "name": "ffmpeg",
-      "host": true,
-      "features": [
-        {
-          "name": "amf",
-          "platform": "(((windows & !arm) | linux) & static)"
-        },
-        {
-          "name": "nvcodec",
-          "platform": "(((windows & !arm) | linux) & static)"
-        },
-        {
-          "name": "qsv",
-          "platform": "(windows & !arm & static)"
-        }
-      ],
-      "platform": "((windows | (linux & !arm32) | osx) & static)"
-    },
-    {
-      "name": "ffmpeg",
-      "host": false,
-      "platform": "((android | ios | (linux & arm32)) & static)"
     }
   ],
   "vcpkg-configuration": {
@@ -96,14 +62,5 @@
       "./res/vcpkg-triplets"
     ]
   },
-  "overrides": [
-    {
-      "name": "ffnvcodec",
-      "version": "12.1.14.0"
-    },
-    {
-      "name": "amd-amf",
-      "version": "1.4.35"
-    }
-  ]
+  "overrides": []
 }

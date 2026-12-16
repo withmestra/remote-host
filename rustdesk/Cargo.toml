@@ -1,11 +1,12 @@
 [package]
-name = "rustdesk"
-version = "1.5.5"
-authors = ["rustdesk <info@rustdesk.com>"]
+name = "mestra-remote"
+version = "1.5.5-mestra.2"
+authors = ["Mestra Labs Pty Ltd", "Purslane Tech Pte. Ltd. (RustDesk, upstream)"]
 edition = "2021"
 build= "build.rs"
-description = "RustDesk Remote Desktop"
-default-run = "rustdesk"
+description = "Mestra Remote host: modified RustDesk (AGPL-3.0)"
+license = "AGPL-3.0-only"
+default-run = "mestra-remote"
 rust-version = "1.75"
 
 [lib]
@@ -13,22 +14,15 @@ name = "librustdesk"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [[bin]]
-name = "naming"
-path = "src/naming.rs"
-
-[[bin]]
-name = "service"
-path = "src/service.rs"
+name = "mestra-remote"
+path = "src/main.rs"
 
 [features]
 inline = []
 use_samplerate = ["samplerate", "libsamplerate-sys"]
 use_rubato = ["rubato"]
 use_dasp = ["dasp"]
-flutter = ["flutter_rust_bridge"]
 default = ["use_dasp"]
-hwcodec = ["scrap/hwcodec"]
-vram = ["scrap/vram"]
 mediacodec = ["scrap/mediacodec"]
 drm = ["scrap/drm"]
 # The display wake, as its OWN compile gate on top of `drm`. Everything else in the drm backend
@@ -75,7 +69,6 @@ num_cpus = "1.15"
 bytes = { version = "1.4", features = ["serde"] }
 default-net = { git = "https://github.com/rustdesk-org/netdev", branch = "rustdesk-0.22" }
 wol-rs = "1.0"
-flutter_rust_bridge = { version = "=1.80", features = ["uuid"], optional = true}
 errno = "0.3"
 rdev = { git = "https://github.com/rustdesk-org/rdev" }
 url = { version = "2.3", features = ["serde"] }
@@ -148,12 +141,19 @@ windows = { version = "0.61", features = [
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_JobObjects",
+    "Win32_System_StationsAndDesktops",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 winreg = "0.11"
 windows-service = "0.6"
 virtual_display = { path = "libs/virtual_display" }
 remote_printer = { path = "libs/remote_printer" }
-impersonate_system = { git = "https://github.com/rustdesk-org/impersonate-system" }
+mestra-host = { path = "../mestra-host" }
+mestra-ticket = { path = "../mestra-ticket" }
 tauri-winrt-notification = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -220,7 +220,7 @@ jni = "0.21"
 android-wakelock = { git = "https://github.com/rustdesk-org/android-wakelock" }
 
 [workspace]
-members = ["libs/scrap", "libs/hbb_common", "libs/base", "libs/enigo", "libs/clipboard", "libs/virtual_display", "libs/virtual_display/dylib", "libs/portable", "libs/remote_printer"]
+members = ["libs/scrap", "libs/hbb_common", "libs/base", "libs/enigo", "libs/clipboard", "libs/virtual_display", "libs/virtual_display/dylib", "libs/remote_printer"]
 exclude = ["vdi/host"]
 
 # Patch libxdo-sys to use a stub implementation that doesn't require libxdo
@@ -264,10 +264,10 @@ webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "e4e17990e
 webrtc-sctp = { git = "https://github.com/rustdesk-org/webrtc", rev = "e4e17990ea8342192d7164d3a8cadc48ef083d5b" }
 
 [package.metadata.winres]
-LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."
-ProductName = "RustDesk"
-FileDescription = "RustDesk Remote Desktop"
-OriginalFilename = "rustdesk.exe"
+LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. Modifications Copyright © 2026 Mestra Labs Pty Ltd. AGPL-3.0."
+ProductName = "Mestra Remote"
+FileDescription = "Mestra Remote host (modified RustDesk, AGPL-3.0)"
+OriginalFilename = "mestra-remote.exe"
 
 [target.'cfg(target_os="windows")'.build-dependencies]
 winres = "0.1"
@@ -283,14 +283,6 @@ hound = "3.5"
 docopt = "1.1"
 tokio = { version = "1.44", features = ["test-util"] }
 
-[package.metadata.bundle]
-name = "RustDesk"
-identifier = "com.carriez.rustdesk"
-icon = ["res/32x32.png", "res/128x128.png", "res/128x128@2x.png"]
-osx_minimum_system_version = "10.14"
-# View Camera needs NSCameraUsageDescription or macOS kills the process at the
-# camera permission prompt; the Flutter bundle gets it via its own Info.plist.
-osx_info_plist_exts = ["res/osx_camera_info.plist"]
 
 #https://github.com/johnthagen/min-sized-rust
 [profile.release]
