@@ -1,0 +1,4 @@
+# Our crates; the Windows build box's tests must find each one (deploy/win-build/box/tests.ps1 in the mestra repo).
+mestra-h264
+mestra-host
+mestra-ticket
