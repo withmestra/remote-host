@@ -1,0 +1,19 @@
+mestra-h264
+Copyright (C) 2026 Mestra Labs Pty Ltd
+
+Licensed under the GNU Affero General Public License v3.0 or later
+(SPDX: AGPL-3.0-or-later).
+
+Provenance: written from scratch against Microsoft's public Media Foundation
+documentation. No code was copied from the `hwcodec` crate (which carries no
+licence); only the shape of RustDesk's encoder seam (libs/scrap/src/common)
+was read to design the interface. `stream::bitrate_kbps` follows the formula of RustDesk's `calc_bitrate`
+(libs/scrap/src/common/hwcodec.rs, AGPL-3.0, Purslane Tech Pte. Ltd.), so that the host keeps its bitrates.
+
+This crate calls the H.264 encoder that ships with Windows (or the GPU vendor's
+driver). It contains no codec implementation of its own. See docs/design.md
+section "Patent and licence position".
+
+Direct dependencies: `thiserror` (MIT/Apache-2.0), `windows` (MIT/Apache-2.0). The transitive
+`windows-*` crates (core, link, result, strings, targets and their platform stubs) are MIT/Apache-2.0
+under Microsoft's copyright; the exact set and versions are pinned in Cargo.lock.

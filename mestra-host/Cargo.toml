@@ -1,0 +1,17 @@
+[package]
+name = "mestra-host"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "AGPL-3.0-only"
+description = "Mestra Remote host glue: signed config, login gate and notice"
+publish = false
+
+[dependencies]
+mestra-ticket = { path = "../mestra-ticket" }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+base64 = "0.22"
+
+# Own workspace, built apart from the RustDesk tree.
+[workspace]
+resolver = "2"

@@ -1,0 +1,20 @@
+[package]
+name = "mestra-ticket"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "AGPL-3.0-only"
+description = "Parse and verify Mestra Remote session tickets for the Mestra Remote host"
+publish = false
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+base64 = "0.22"
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4"
+
+# Own workspace: this crate is built alone, apart from the RustDesk tree.
+[workspace]
+resolver = "2"

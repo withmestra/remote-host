@@ -1,0 +1,98 @@
+{
+  "spec": "ticket.go: base64url-nopad(payload82 || ed25519(domain || payload82)); payload = version 1, session, screen, org (16 bytes each), perms (1), not_before and expires (int64 big-endian Unix seconds), nonce (16)",
+  "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "domain_hex": "6d65737472612d72656d6f74652d7469636b65742d763100",
+  "valid": [
+    {
+      "name": "view",
+      "session_id": "11111111-2222-4333-8444-555555555555",
+      "screen_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "org_id": "01234567-89ab-4cde-8f01-23456789abcd",
+      "perms": 1,
+      "not_before": 1800000000,
+      "expires": 1800000300,
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "payload_hex": "0111111111222243338444555555555555aaaaaaaabbbb4ccc8dddeeeeeeeeeeee0123456789ab4cde8f0123456789abcd01000000006b49d200000000006b49d32c000102030405060708090a0b0c0d0e0f",
+      "signature_hex": "ca1fd97b10d9dcdf6e9a9b347fb014899bb451726beb7901281872e6f9dfc0bbacdb64aec265735c4d96df7e6ab948c53f8aa25e6a452526d5e5cd2a200c8004",
+      "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQEAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XsQ2dzfbpqbNH-wFImbtFFya-t5ASgYcub538C7rNtkrsJlc1xNlt9-arlIxT-Kol5qRSUm1eXNKiAMgAQ"
+    },
+    {
+      "name": "control",
+      "session_id": "11111111-2222-4333-8444-555555555556",
+      "screen_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "org_id": "01234567-89ab-4cde-8f01-23456789abcd",
+      "perms": 3,
+      "not_before": 1800000000,
+      "expires": 1800000300,
+      "nonce": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "payload_hex": "0111111111222243338444555555555556aaaaaaaabbbb4ccc8dddeeeeeeeeeeee0123456789ab4cde8f0123456789abcd03000000006b49d200000000006b49d32cf0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "signature_hex": "60e5eb4649cacdb329e000306e25cff126367e6100afe39a89cc56c3a854e8966b72b5fb37022b802142e89d9a7a305d58608fa4600c380fc0349e8b9a8a9206",
+      "ticket": "AREREREiIkMzhERVVVVVVVaqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQMAAAAAa0nSAAAAAABrSdMs8PHy8_T19vf4-fr7_P3-_2Dl60ZJys2zKeAAMG4lz_EmNn5hAK_jmonMVsOoVOiWa3K1-zcCK4AhQuidmnowXVhgj6RgDDgPwDSei5qKkgY"
+    },
+    {
+      "name": "shell",
+      "session_id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "screen_id": "00000000-0000-4000-8000-000000000000",
+      "org_id": "ffffffff-0000-4fff-8000-ffffffffffff",
+      "perms": 4,
+      "not_before": 2000000000,
+      "expires": 2000003600,
+      "nonce": "ffffffffffffffffffffffffffffffff",
+      "payload_hex": "01ffffffffffff4fff8fffffffffffffff00000000000040008000000000000000ffffffff00004fff8000ffffffffffff040000000077359400000000007735a210ffffffffffffffffffffffffffffffff",
+      "signature_hex": "b03f251251455b5436cbf2e365f77a400d9e9210efa79c325c876b36051785a8e3ebbf3bcbdc1fb6cefacd5722712ae3073dc8e6a110a8fe0624fdf16d433502",
+      "ticket": "Af_______0__j_________8AAAAAAABAAIAAAAAAAAAA_____wAAT_-AAP_______wQAAAAAdzWUAAAAAAB3NaIQ_____________________7A_JRJRRVtUNsvy42X3ekANnpIQ76ecMlyHazYFF4Wo4-u_O8vcH7bO-s1XInEq4wc9yOahEKj-BiT98W1DNQI"
+    }
+  ],
+  "refused": [
+    {
+      "name": "not yet",
+      "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQEAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XsQ2dzfbpqbNH-wFImbtFFya-t5ASgYcub538C7rNtkrsJlc1xNlt9-arlIxT-Kol5qRSUm1eXNKiAMgAQ",
+      "now": 1799999999,
+      "error": "not_yet"
+    },
+    {
+      "name": "expires exactly at its expiry",
+      "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQEAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XsQ2dzfbpqbNH-wFImbtFFya-t5ASgYcub538C7rNtkrsJlc1xNlt9-arlIxT-Kol5qRSUm1eXNKiAMgAQ",
+      "now": 1800000300,
+      "error": "expired"
+    },
+    {
+      "name": "a payload byte changed (the screen)",
+      "ticket": "AREREREiIkMzhERVVVVVVVWqqqqru7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQEAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XsQ2dzfbpqbNH-wFImbtFFya-t5ASgYcub538C7rNtkrsJlc1xNlt9-arlIxT-Kol5qRSUm1eXNKiAMgAQ",
+      "now": 1800000100,
+      "error": "signature"
+    },
+    {
+      "name": "a signature byte changed",
+      "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQEAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XoQ2dzfbpqbNH-wFImbtFFya-t5ASgYcub538C7rNtkrsJlc1xNlt9-arlIxT-Kol5qRSUm1eXNKiAMgAQ",
+      "now": 1800000100,
+      "error": "signature"
+    },
+    {
+      "name": "perms changed to control",
+      "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQAAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XsQ2dzfbpqbNH-wFImbtFFya-t5ASgYcub538C7rNtkrsJlc1xNlt9-arlIxT-Kol5qRSUm1eXNKiAMgAQ",
+      "now": 1800000100,
+      "error": "signature"
+    },
+    {
+      "name": "truncated",
+      "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQEAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XsQ2dzfbpqbNH-wFImbtFFya-t5ASgYcub538C7rNtkrsJlc1xNlt9-arlIxT-Kol5qRSUm1eXNKiA",
+      "now": 1800000100,
+      "error": "malformed"
+    },
+    {
+      "name": "standard base64 with padding",
+      "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQEAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XsQ2dzfbpqbNH+wFImbtFFya+t5ASgYcub538C7rNtkrsJlc1xNlt9+arlIxT+Kol5qRSUm1eXNKiAMgAQ=",
+      "now": 1800000100,
+      "error": "malformed"
+    },
+    {
+      "name": "empty",
+      "ticket": "",
+      "now": 1800000100,
+      "error": "malformed"
+    }
+  ],
+  "valid_at_note": "view, control: valid for now in [1800000000, 1800000300); shell: [2000000000, 2000003600)"
+}

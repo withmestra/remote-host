@@ -1,0 +1,60 @@
+# The control pipe's protocol, shared by the host (mestra-host/src/tests.rs, where this file lives) and the Player
+# (mestra/player/remotectl/testdata/control_vectors.txt, an unchanged copy whose SHA-256 its test pins). Change both together.
+# now|command line|what the host does, joined with "; "|the whole answer, \n for a newline
+# Two sessions are open throughout: 0b0c... and 1b0c...; the second was ended at the screen.
+1000|END 0b0c0d0e-1111-4222-8333-444455556666|end 0b0c0d0e-1111-4222-8333-444455556666 ended|ok\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 ended|end 0b0c0d0e-1111-4222-8333-444455556666 ended|ok\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 limit|end 0b0c0d0e-1111-4222-8333-444455556666 limit|ok\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 idle|end 0b0c0d0e-1111-4222-8333-444455556666 idle|ok\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 window|end 0b0c0d0e-1111-4222-8333-444455556666 window|ok\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 off|end 0b0c0d0e-1111-4222-8333-444455556666 off|ok\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 stopped|end 0b0c0d0e-1111-4222-8333-444455556666 stopped|ok\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 moved|end 0b0c0d0e-1111-4222-8333-444455556666 moved|ok\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 lost|end 0b0c0d0e-1111-4222-8333-444455556666 lost|ok\n
+1000|END_ALL|end_all lost|ok\n
+1000|HOLD 1001|hold 1001; end_all stopped|ok\n
+1000|HOLD 2593000|hold 2593000; end_all stopped|ok\n
+1000|RELEASE|hold 0|ok\n
+1000|CLOCK -30|clock -30|ok\n
+1000|CLOCK 0|clock 0|ok\n
+1000|CLOCK 86400|clock 86400|ok\n
+1000|CLOCK -86400|clock -86400|ok\n
+1000|STATUS||session 0b0c0d0e-1111-4222-8333-444455556666\nsession 1b0c0d0e-1111-4222-8333-444455556666\nok\n
+1000|STATUS ended||session 0b0c0d0e-1111-4222-8333-444455556666\nsession 1b0c0d0e-1111-4222-8333-444455556666\nended 1b0c0d0e-1111-4222-8333-444455556666 screen\nok\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 screen||err\n
+1000|||err\n
+1000|END||err\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 nope||err\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 limit x||err\n
+1000|END nope||err\n
+1000|END_ALL x||err\n
+1000|HOLD||err\n
+1000|HOLD 1000||err\n
+1000|HOLD 999||err\n
+1000|HOLD 2593001||err\n
+1000|HOLD x||err\n
+1000|CLOCK 86401||err\n
+1000|CLOCK -86401||err\n
+1000|CLOCK||err\n
+1000|clock 5||err\n
+1000|KILL||err\n
+1000|STATUS x||err\n
+1000|status||err\n
+1000|RELEASE x||err\n
+1000|END 0B0C0D0E-1111-4222-8333-444455556666||err\n
+1000| END_ALL||err\n
+1000|END 0b0c0d0e-1111-4222-8333-444455556666 ||err\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 3600 600 T2xpdmUgT3duZXI SGFyYm91ciAmIFZpbmUgT3V0ZG9vcg Q2FsbCAwMiA1NTUwIDAxNDIu|session 0b0c0d0e-1111-4222-8333-444455556666 3600 600 Olive Owner/Harbour & Vine Outdoor/Call 02 5550 0142.|ok\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 0 1 Wm_Dqw - -|session 0b0c0d0e-1111-4222-8333-444455556666 0 1 Zoë//|ok\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 86400 86400 - - -|session 0b0c0d0e-1111-4222-8333-444455556666 86400 86400 //|ok\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 3600 600 QeKArkIK 4oCL eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA|session 0b0c0d0e-1111-4222-8333-444455556666 3600 600 AB/another organisation/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…|ok\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 86401 600 YQ Yg Yw||err\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 60 0 YQ Yg Yw||err\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 60 86401 YQ Yg Yw||err\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 -1 60 - - -||err\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 60 60 - -||err\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 60 60 - - - -||err\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 60 60 a== - -||err\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 60 60 _w - -||err\n
+1000|SESSION 0b0c0d0e-1111-4222-8333-444455556666 60 60  - -||err\n
+1000|SESSION nope 60 60 - - -||err\n
