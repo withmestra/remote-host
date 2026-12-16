@@ -4592,7 +4592,7 @@ dependencies = [
 
 [[package]]
 name = "mestra-remote"
-version = "1.5.5-mestra.2"
+version = "1.5.5-mestra.3"
 dependencies = [
  "android-wakelock",
  "android_logger",

@@ -23,7 +23,7 @@ enables Remote and accepts the terms, and removed when they disable it.
   screen's `host.conf`, and passes the exe's own SHA-256 to the script.
 - **Putting a build on offer**: the build box always writes `signable: false` in build.json, with the hash of the unsigned program. The
   signing step checks that the commit is on the published main, signs `mestra-remote.exe`, and writes a build.json for the signed program:
-  `signable: true`, `version` (the program's ProductVersion, such as `1.5.5-mestra.2`) and `exeSha256` of the signed file. Mestra checks
+  `signable: true`, `version` (the program's ProductVersion, such as `1.5.5-mestra.3`) and `exeSha256` of the signed file. Mestra checks
   all of it, its signature included, before it pins the package. The
   signing certificate changes every few days, so the thumbprint is read from each build and never reused.
 - **Why a session ended**: when Mestra or the length limit ends one, the viewer's close reason is `Closed by Mestra: <code>`, the code one of

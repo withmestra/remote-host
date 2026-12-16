@@ -1,6 +1,6 @@
 [package]
 name = "mestra-remote"
-version = "1.5.5-mestra.2"
+version = "1.5.5-mestra.3"
 authors = ["Mestra Labs Pty Ltd", "Purslane Tech Pte. Ltd. (RustDesk, upstream)"]
 edition = "2021"
 build= "build.rs"
