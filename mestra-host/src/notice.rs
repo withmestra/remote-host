@@ -1213,7 +1213,7 @@ mod tests {
                 let pattern: Vec<Look> = (0..len).map(|i| kinds[n / 3usize.pow(i) % 3]).collect();
                 let run = |map: &dyn Fn(Look) -> Look| ends_at(pattern.iter().cycle().take(200).map(|l| map(*l)));
                 let (now, old) = (run(&|l| l), run(&before));
-                assert!(old.is_none_or(|o| now.is_some_and(|n| n <= o)), "{pattern:?}: now {now:?}, before {old:?}");
+                assert!(old.map_or(true, |o| now.is_some_and(|n| n <= o)), "{pattern:?}: now {now:?}, before {old:?}");
                 runs += 1;
             }
         }
