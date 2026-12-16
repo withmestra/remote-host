@@ -45,7 +45,9 @@ change set is the difference from it.
 - The host tells the Player, in `STATUS ended`, which sessions the viewer closed itself: the viewer's close reason, as against a dropped link
   (`mestra-host/src/sessions.rs`, `mestra-host/src/control.rs`, `src/mestra/signal.rs`, `src/server/connection.rs`).
 - A look made while Windows shows its secure desktop, or as it switches to or from it, no longer counts as the notice hidden by a window: the
-  desktop is asked at the start and the end of a look, and for half a second after (`mestra-host/src/notice.rs`, `src/mestra/notice_win.rs`).
+  desktop is asked at the start and the end of a look, and for half a second after; such a look is neutral, neither adding to the time the
+  notice was unseen nor taking any off, and one that found it hidden is logged and counted as a hidden look (`mestra-host/src/notice.rs`,
+  `src/mestra/notice_win.rs`).
 - The installer no longer fails when one of the host's processes ends by itself just before it stops it (`deploy/install-lib.ps1`, `deploy/install-mestra-remote.ps1`).
 - **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side
   (`src/client*`), its updater (`src/updater*`), LAN discovery (`src/lan.rs`), the direct server in `src/rendezvous_mediator.rs` and the web
