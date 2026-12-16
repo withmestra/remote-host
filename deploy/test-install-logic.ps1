@@ -44,8 +44,10 @@ function Start-Child([string]$code) { Start-Process -FilePath $self -ArgumentLis
 $gone = Start-Child 'exit 0'
 $gone.WaitForExit()
 $err = $null
-try { Stop-OurProcess $gone.Id $self } catch { $err = $_ }
+$out = $null
+try { $out = Stop-OurProcess $gone.Id $self } catch { $err = $_ }
 Check 'a process that has ended by itself' ($null -eq $err) 'True'
+Check 'and nothing is output, so nothing is waited for' ($null -eq $out) 'True'
 $err = $null
 try { Stop-Process -Id $gone.Id -Force -ErrorAction Stop } catch { $err = $_ }
 Check 'plain Stop-Process on it is the error' ($null -ne $err) 'True'
@@ -54,7 +56,8 @@ $err = $null
 try { Stop-OurProcess $live.Id $self { param($p) throw 'access denied' } } catch { $err = $_ }
 Check 'one that is still there and refused is an error' "$err" 'access denied'
 Check 'and is still there' (-not $live.HasExited) 'True'
-Stop-OurProcess $live.Id (Join-Path $PSScriptRoot 'not-ours.exe')
+$out = Stop-OurProcess $live.Id (Join-Path $PSScriptRoot 'not-ours.exe')
+Check 'nothing is output for another program' ($null -eq $out) 'True'
 # A path that can't be read is an error, not a quiet return (the shadowed Get-Process hands back a process whose Path throws).
 function Get-Process { param($Id, $ErrorAction) $o = [pscustomobject]@{ Handle = 1; HasExited = $false }; $o | Add-Member -MemberType ScriptProperty -Name Path -Value { throw 'access denied' }; $o }
 $err = $null
@@ -62,7 +65,8 @@ try { Stop-OurProcess 4242 $self } catch { $err = $_ }
 Check 'a path that cannot be read is an error' ("$err" -like 'cannot read the path of process 4242*') 'True'
 Remove-Item Function:\Get-Process
 Check 'an id that is another program is left alone' (-not $live.HasExited) 'True'
-Stop-OurProcess $live.Id $self
+$out = Stop-OurProcess $live.Id $self
+Check 'true is output for one that was stopped' "$out" 'True'
 Check 'a live process of ours is stopped' ($live.WaitForExit(10000)) 'True'
 function Facts($h) { $f = @{ Exists = $true; IsDir = $true; Reparse = $false; Owner = 'S-1-5-32-544'; Aces = @() }; foreach ($k in $h.Keys) { $f[$k] = $h[$k] }; $f }
 function Ace($sid, $mask, $inheritOnly = $false, $allow = $true) { , @(@{ Allow = $allow; InheritOnly = $inheritOnly; Mask = $mask; Sid = $sid }) }

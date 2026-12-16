@@ -138,8 +138,10 @@ function Stop-HostService {
   # The service starts --server and --notice children in the console session; end them by exact path and PID, never by pattern.
   foreach ($p in Get-CimInstance Win32_Process -Filter "Name='mestra-remote.exe'" -ErrorAction SilentlyContinue) {
     if ($p.ExecutablePath -eq $Exe) {
-      Stop-OurProcess $p.ProcessId $Exe   # it may have ended by itself since the list was made, and its id may be another program's by now
-      Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue   # its files can be deleted once it has gone
+      # It may have ended by itself since the list was made, and its id may be another program's by now: only one that was stopped is waited for.
+      if (Stop-OurProcess $p.ProcessId $Exe) {
+        Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue   # its files can be deleted once it has gone
+      }
     }
   }
 }
