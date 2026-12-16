@@ -3,8 +3,74 @@
 
 const NOTICE_WIN: &str = include_str!("../../rustdesk/src/mestra/notice_win.rs");
 
+fn at(c: &[char], i: usize, k: usize) -> Option<char> {
+    c.get(i + k).copied()
+}
+
+/// The code of a Rust source, with its comments (`//` and `/* */`) blanked, and its strings and characters kept as they are.
+fn code(src: &str) -> String {
+    let c: Vec<char> = src.chars().collect();
+    let (mut out, mut i) = (String::with_capacity(src.len()), 0);
+    while i < c.len() {
+        match (c[i], at(&c, i, 1)) {
+            ('/', Some('/')) => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ('/', Some('*')) => {
+                let mut depth = 0;
+                while i < c.len() {
+                    if (c[i], at(&c, i, 1)) == ('/', Some('*')) {
+                        depth += 1;
+                        i += 2;
+                    } else if (c[i], at(&c, i, 1)) == ('*', Some('/')) {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        if c[i] == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            ('"', _) => {
+                out.push('"');
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' {
+                        out.push(c[i]);
+                        i += 1;
+                    }
+                    if i < c.len() {
+                        out.push(c[i]);
+                    }
+                    i += 1;
+                }
+                out.push('"');
+                i += 1;
+            }
+            ('\'', Some(x)) if (x != '\\' && at(&c, i, 2) == Some('\'')) || (x == '\\' && at(&c, i, 3) == Some('\'')) => {
+                let n = if x == '\\' { 4 } else { 3 };
+                out.extend(&c[i..(i + n).min(c.len())]);
+                i += n;
+            }
+            (ch, _) => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Whether the code (not a comment) of `src` has `what`.
 fn has(src: &str, what: &str) -> bool {
-    src.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(what))
+    code(src).contains(what)
 }
 
 #[test]
@@ -24,16 +90,34 @@ fn a_touch_pinch_is_refused_and_presses_no_ctrl() {
     assert!(!has(INPUT, "key_down(Key::Control)"), "no other Ctrl is pressed without being let go in the same call");
 }
 
-/// The text of one function: from its signature to the next line that starts at column 0 with `}`.
-fn body<'a>(src: &'a str, signature: &str) -> &'a str {
-    let at = src.find(signature).unwrap_or_else(|| panic!("{signature} is gone"));
-    let rest = &src[at..];
-    &rest[..rest.find("\n}\n").unwrap_or(rest.len())]
+/// The code of one function or method, from its signature to the brace that closes it, counting braces (strings and comments are not
+/// counted). Panics if there is no such function.
+fn body(src: &str, signature: &str) -> String {
+    let code = code(src);
+    let at = code.find(signature).unwrap_or_else(|| panic!("{signature} is gone"));
+    let rest = &code[at..];
+    let open = rest.find('{').expect("a body");
+    let (mut depth, mut in_string, mut prev) = (0i32, false, ' ');
+    for (i, ch) in rest[open..].char_indices() {
+        match ch {
+            '"' if prev != '\\' => in_string = !in_string,
+            '{' if !in_string => depth += 1,
+            '}' if !in_string => {
+                depth -= 1;
+                if depth == 0 {
+                    return rest[..open + i + 1].to_owned();
+                }
+            }
+            _ => {}
+        }
+        prev = if prev == '\\' && ch == '\\' { ' ' } else { ch };
+    }
+    panic!("{signature} has no end")
 }
 
 #[test]
 fn a_session_that_ends_is_let_go_of_on_the_desktop_that_has_the_input_and_only_what_was_let_go_of_is_forgotten() {
-    let f = body(INPUT, "pub fn release_conn_input(conn: i32)");
+    let f = &body(INPUT, "pub fn release_conn_input(conn: i32)");
     let (desk, take) = (f.find("try_change_desktop()").expect("switches desktop"), f.find("end_conn(conn)").expect("takes its keys"));
     assert!(desk < take, "the desktop first");
     assert!(has(f, "KEYS_DOWN.lock().unwrap().done(conn, &record_key)") && has(f, "BUTTONS_DOWN.lock().unwrap().done(conn, &button)"));
@@ -44,33 +128,43 @@ fn a_session_that_ends_is_let_go_of_on_the_desktop_that_has_the_input_and_only_w
 fn a_connection_lets_go_when_it_closes_and_again_when_its_input_thread_exits() {
     assert!(has(CONNECTION, "self.tx_input.send(MessageInput::End).ok();"), "on_close queues the end, behind the input already sent");
     assert!(has(CONNECTION, "MessageInput::End => release_conn_input(conn_id)"));
-    let f = body(CONNECTION, "fn handle_input(");
+    let f = &body(CONNECTION, "fn handle_input(");
+    assert!(!f.contains("post_seq_loop"), "the body is the function, not the impl block it is in");
     assert!(has(f, "set_input_conn(conn_id);"), "what the thread presses is the connection's");
     assert!(f.matches("release_conn_input(conn_id)").count() >= 2, "and once more when the thread exits");
 }
 
 #[test]
 fn mouse_buttons_have_the_stuck_input_backstop_and_a_start_lets_go_of_what_a_crash_left() {
-    let f = body(INPUT, "fn fix_key_down_timeout(force: bool)");
+    let f = &body(INPUT, "fn fix_key_down_timeout(force: bool)");
     assert!(has(f, "BUTTONS_DOWN.lock().unwrap().older_than("), "buttons as well as keys");
-    let l = body(INPUT, "pub fn fix_key_down_timeout_loop()");
+    let l = &body(INPUT, "pub fn fix_key_down_timeout_loop()");
     assert!(has(l, "release_left_over_input();"), "at the start of --server");
-    let r = body(INPUT, "pub fn release_left_over_input()");
+    let r = &body(INPUT, "pub fn release_left_over_input()");
     assert!(has(r, "release_device_modifiers();") && has(r, "button_is_down"));
 }
 
 #[test]
-fn a_connection_that_holds_too_many_keys_has_the_oldest_let_go_of() {
-    let f = body(INPUT, "fn record_pressed_key(");
-    assert!(has(f, "key_down.press(conn, record_key, Instant::now())") && has(f, "evicted.push(over)"));
-    assert!(has(INPUT, "fn release_evicted()"));
+fn a_press_past_the_limit_is_not_injected() {
+    let f = &body(INPUT, "fn record_pressed_key(");
+    assert!(has(f, "key_down.press(conn, record_key, Instant::now())"));
+    assert!(!has(INPUT, "EVICTED"));
+    assert_eq!(INPUT.matches("if !record_pressed_key(").count(), 2, "both raw-key paths stop");
+    assert_eq!(INPUT.matches("if record_pressed_key(").count(), 2, "and both legacy paths");
 }
 
 #[test]
 fn only_a_desktop_connection_is_marked_as_the_sessions_main_one_and_the_viewers_close_reason_is_passed_on() {
     assert!(has(CONNECTION, "crate::mestra::signal::is_main(self.inner.id());"));
-    let f = body(CONNECTION, "async fn on_message(&mut self, msg: Message)");
-    assert!(has(f, "if self.authorized {") && has(f, "crate::mestra::signal::viewer_closed(self.inner.id());"));
+    let f = &body(CONNECTION, "async fn on_message(&mut self, msg: Message)");
+    // The first branch of the function is the close reason, and the viewer's close is passed on only inside `if self.authorized {`.
+    let guard = f.find("if self.authorized {").expect("the guard");
+    let call = f.find("crate::mestra::signal::viewer_closed(self.inner.id());").expect("passed on");
+    let close = f.find("self.on_close(\"Peer close\", true)").expect("the close");
+    assert!(guard < call && call < close, "the call is inside the guard, and before the close");
+    let inside = &f[guard..call];
+    assert!(!inside.contains('}'), "the guard still holds when the call is reached");
+    assert!(f[call..].find('}').is_some_and(|end| f[call..call + end].matches('{').count() == 0), "and it ends the guard");
     assert!(has(CONNECTION, "if matches!(kind, SessionKind::Desktop) {"));
 }
 
