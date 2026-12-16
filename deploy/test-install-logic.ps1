@@ -55,6 +55,12 @@ try { Stop-OurProcess $live.Id $self { param($p) throw 'access denied' } } catch
 Check 'one that is still there and refused is an error' "$err" 'access denied'
 Check 'and is still there' (-not $live.HasExited) 'True'
 Stop-OurProcess $live.Id (Join-Path $PSScriptRoot 'not-ours.exe')
+# A path that can't be read is an error, not a quiet return (the shadowed Get-Process hands back a process whose Path throws).
+function Get-Process { param($Id, $ErrorAction) $o = [pscustomobject]@{ Handle = 1; HasExited = $false }; $o | Add-Member -MemberType ScriptProperty -Name Path -Value { throw 'access denied' }; $o }
+$err = $null
+try { Stop-OurProcess 4242 $self } catch { $err = $_ }
+Check 'a path that cannot be read is an error' ("$err" -like 'cannot read the path of process 4242*') 'True'
+Remove-Item Function:\Get-Process
 Check 'an id that is another program is left alone' (-not $live.HasExited) 'True'
 Stop-OurProcess $live.Id $self
 Check 'a live process of ours is stopped' ($live.WaitForExit(10000)) 'True'

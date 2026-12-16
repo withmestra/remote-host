@@ -77,13 +77,16 @@ function Get-MissingDocs([string]$dir) {
 
 # Ends one of our processes. The list it came from is a moment old: the process may have ended by itself since (the service says "stopped" just
 # before its process goes), and that is not an error; its id may even belong to another program by now, which must be left alone. So the id is
-# looked up once, the process it finds must be the program at $exe, and that same object is the one stopped. Any other failure, such as a refusal
-# while it is still there, is an error. $stop is the way to stop it, so that a test can refuse.
+# looked up once and its handle taken at once, so that the check and the stop are of the one process and not of whatever has the id by then;
+# the process it finds must be the program at $exe. Any other failure, such as a refusal while it is still there, or a path that can't be
+# read, is an error. $stop is the way to stop it, so that a test can refuse.
 function Stop-OurProcess([int]$id, [string]$exe, [scriptblock]$stop = { param($p) $p.Kill() }) {
   $p = Get-Process -Id $id -ErrorAction SilentlyContinue
   if (-not $p) { return }
-  $path = try { $p.Path } catch { $null }
-  if (-not $path -or $path -ne $exe) { return }
+  try { $null = $p.Handle } catch { if ($p.HasExited) { return }; throw }
+  $path = try { $p.Path } catch { if ($p.HasExited) { return }; throw "cannot read the path of process ${id}: $($_.Exception.Message)" }
+  if (-not $path) { throw "cannot read the path of process $id" }
+  if ($path -ne $exe) { return }
   try {
     & $stop $p
   } catch {
