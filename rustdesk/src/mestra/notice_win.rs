@@ -79,8 +79,15 @@ impl BannerLauncher for WinLauncher {
     fn look(&self, banner: &Child) -> Look {
         let seen = on_desktop(|| look_again(|| see(banner)));
         let look = seen.judge();
-        if look != Look::Shown {
-            hbb_common::throttled_log!(Duration::from_secs(1), warn, "mestra notice: {look:?}: {}", said(&seen));
+        // On the secure desktop (`Passing`) there is nothing to say. A look just after it that found the notice hidden is said as a hidden one,
+        // so that the visit's notice rule counts it, though it adds nothing to the time it was unseen.
+        let name = match look {
+            Look::Shown | Look::Passing => None,
+            Look::PassingHidden => Some(Look::Hidden),
+            l => Some(l),
+        };
+        if let Some(name) = name {
+            hbb_common::throttled_log!(Duration::from_secs(1), warn, "mestra notice: {name:?}: {}", said(&seen));
         }
         look
     }
@@ -223,7 +230,8 @@ fn said(seen: &Seen) -> String {
         ),
         None => "no window".to_owned(),
     };
-    format!("secure desktop {}, running {}, {w}", seen.secure, seen.running)
+    let near = if seen.lingering { " (just left it)" } else { "" };
+    format!("secure desktop {}{near}, running {}, {w}", seen.secure, seen.running)
 }
 
 fn told(m: Missed) -> String {
@@ -258,9 +266,9 @@ fn is_up(b: &Child) -> bool {
 /// On the banner's desktop ([`on_desktop`]).
 fn see(b: &Child) -> Seen {
     let before = is_secure();
-    let mut seen = Seen { secure: before, running: !b.has_exited(), window: None };
+    let mut seen = Seen { secure: before, lingering: false, running: !b.has_exited(), window: None };
     if !seen.running {
-        seen.secure = secure_now(before, before);
+        (seen.secure, seen.lingering) = secure_now(before, before);
         return seen;
     }
     // SAFETY: plain queries of windows, which may go away at any time: each then fails by itself.
@@ -268,14 +276,15 @@ fn see(b: &Child) -> Seen {
         seen.window = window_of(b).map(|h| look_at(h, |at| painted(at)));
     }
     // Asked again at the end: the desktop can switch while the windows and pixels are read.
-    seen.secure = secure_now(before, is_secure());
+    (seen.secure, seen.lingering) = secure_now(before, is_secure());
     seen
 }
 
 /// [`SecureSeen::judge`] for the look that has just been made.
-fn secure_now(before: bool, after: bool) -> bool {
+fn secure_now(before: bool, after: bool) -> (bool, bool) {
     static SEEN: OnceLock<Mutex<notice::SecureSeen>> = OnceLock::new();
-    SEEN.get_or_init(Default::default).lock().unwrap().judge(before, after, Instant::now())
+    let on = SEEN.get_or_init(Default::default).lock().unwrap().judge(before, after, Instant::now());
+    (on == notice::Desktop::Secure, on == notice::Desktop::Lingering)
 }
 
 /// `read` counts the points of that part of the screen that have the banner's colour ([`painted`]).
@@ -1005,12 +1014,12 @@ mod tests {
     fn the_log_says_what_was_seen_in_numbers() {
         let at = |x| Window { answers: true, visible: false, at: [0, 699, 1024, 768], screen: [0, 0, 1024, 768], above: vec![[0, 0, 9, 9]; 2], painted: (x, 96), moved: true };
         assert_eq!(
-            said(&Seen { secure: false, running: true, window: Some(at(7)) }),
+            said(&Seen { secure: false, running: true, lingering: false, window: Some(at(7)) }),
             "secure desktop false, running true, painted 7 of 96, at [0, 699, 1024, 768], screen [0, 0, 1024, 768], visible false, answers true, windows above 2, moved true, covered false"
         );
         let behind = Window { above: vec![[0, 0, 1024, 700]], ..at(7) };
-        assert!(said(&Seen { secure: false, running: true, window: Some(behind) }).ends_with("windows above 1, moved true, covered true"));
-        assert_eq!(said(&Seen { secure: true, running: false, window: None }), "secure desktop true, running false, no window");
+        assert!(said(&Seen { secure: false, running: true, lingering: false, window: Some(behind) }).ends_with("windows above 1, moved true, covered true"));
+        assert_eq!(said(&Seen { secure: true, running: false, lingering: false, window: None }), "secure desktop true, running false, no window");
         let m = Missed { times: 2, in_a_row: 1, to_the_end: false };
         assert_eq!(told(m), "was hidden 2 times, 1 looks in a row at most, no longer hidden");
         assert_eq!(told(Missed { to_the_end: true, ..m }), "was hidden 2 times, 1 looks in a row at most, to the session's end");
@@ -1143,7 +1152,7 @@ mod tests {
     /// A service's desktop is never the one that is shown: only there it counts as shown.
     fn sight(mut window: Window) -> Seen {
         window.visible |= !is_input_desktop();
-        Seen { secure: false, running: true, window: Some(window) }
+        Seen { secure: false, running: true, lingering: false, window: Some(window) }
     }
 
     /// The notice opens for a new text just before a look or between its two halves. A single look can take it for blank.

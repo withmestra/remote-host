@@ -25,3 +25,7 @@ pub mod watch;
 
 #[cfg(test)]
 mod tests;
+
+/// The calls in `rustdesk/` that no test here can run (it needs Windows and the whole tree) are pinned by reading its source: taking one out fails.
+#[cfg(test)]
+mod wiring;
