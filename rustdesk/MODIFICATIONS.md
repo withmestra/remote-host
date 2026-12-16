@@ -44,6 +44,8 @@ change set is the difference from it.
   `src/server/connection.rs`).
 - The host tells the Player, in `STATUS ended`, which sessions the viewer closed itself: the viewer's close reason, as against a dropped link
   (`mestra-host/src/sessions.rs`, `mestra-host/src/control.rs`, `src/mestra/signal.rs`, `src/server/connection.rs`).
+- A look made while Windows shows its secure desktop, or as it switches to or from it, no longer counts as the notice hidden by a window: the
+  desktop is asked at the start and the end of a look, and for half a second after (`mestra-host/src/notice.rs`, `src/mestra/notice_win.rs`).
 - **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side
   (`src/client*`), its updater (`src/updater*`), LAN discovery (`src/lan.rs`), the direct server in `src/rendezvous_mediator.rs` and the web
   console's client (`src/hbbs_http*`), which has no server to ask. `--cm` and `--whiteboard` return at once. `libs/remote_printer` and

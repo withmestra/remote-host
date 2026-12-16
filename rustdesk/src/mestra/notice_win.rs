@@ -149,8 +149,13 @@ fn on_desktop<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 fn is_secure() -> bool {
     // SAFETY: the buffer and its length are ours; the desktop is closed here.
     unsafe {
-        let Ok(d) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else {
-            return false;
+        let d = match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
+            Ok(d) => d,
+            Err(e) => {
+                // Windows refuses this while it switches desktop; if it is refused for good, a visit's log says so.
+                hbb_common::throttled_log!(Duration::from_secs(10), warn, "mestra notice: the input desktop can't be opened: {e}");
+                return false;
+            }
         };
         let mut name = [0u16; 64];
         let size = std::mem::size_of_val(&name) as u32;
@@ -252,15 +257,25 @@ fn is_up(b: &Child) -> bool {
 
 /// On the banner's desktop ([`on_desktop`]).
 fn see(b: &Child) -> Seen {
-    let mut seen = Seen { secure: is_secure(), running: !b.has_exited(), window: None };
+    let before = is_secure();
+    let mut seen = Seen { secure: before, running: !b.has_exited(), window: None };
     if !seen.running {
+        seen.secure = secure_now(before, before);
         return seen;
     }
     // SAFETY: plain queries of windows, which may go away at any time: each then fails by itself.
     unsafe {
         seen.window = window_of(b).map(|h| look_at(h, |at| painted(at)));
     }
+    // Asked again at the end: the desktop can switch while the windows and pixels are read.
+    seen.secure = secure_now(before, is_secure());
     seen
+}
+
+/// [`SecureSeen::judge`] for the look that has just been made.
+fn secure_now(before: bool, after: bool) -> bool {
+    static SEEN: OnceLock<Mutex<notice::SecureSeen>> = OnceLock::new();
+    SEEN.get_or_init(Default::default).lock().unwrap().judge(before, after, Instant::now())
 }
 
 /// `read` counts the points of that part of the screen that have the banner's colour ([`painted`]).

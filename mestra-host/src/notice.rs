@@ -326,7 +326,7 @@ pub type Rect = [i32; 4];
 /// What the platform sees of a banner.
 #[derive(Clone, Debug)]
 pub struct Seen {
-    /// The desktop on the screen is Windows' own secure one, not the user's.
+    /// The desktop on the screen is Windows' own secure one, not the user's, or was a moment ago ([`SecureSeen`]).
     pub secure: bool,
     pub running: bool,
     /// `None`: it has no window.
@@ -364,6 +364,31 @@ pub fn unit(width: i32, height: i32) -> f64 {
 /// The least width and height of a banner, in units. The smallest is the folded tag, 3 high, with a name and a time. One made smaller is not the
 /// banner's doing, and can't be read.
 const LEAST: (f64, f64) = (8., 2.8);
+
+/// How long a look counts as made on Windows' secure desktop after it was last seen. The desktop does not switch in an instant: the user's
+/// desktop is left unpainted for a moment on the way there and on the way back, and a look made then (about a quarter of a second at each
+/// Ctrl+Alt+Del was logged) found the banner blank under a pile of windows that were not its own. Short, so that a banner that is really
+/// hidden once the secure desktop is gone is still hidden.
+pub const SECURE_GRACE: Duration = Duration::from_millis(500);
+
+/// Whether a look was made while Windows showed its secure desktop (the Ctrl+Alt+Del page, the sign-in or lock screen, an administrator's prompt).
+/// One question asked at the start of a look is not enough: the look reads windows and pixels for as long as 150 ms, and the desktop can switch
+/// in the middle of it. So it is asked before and after, and a look that follows closely on one that saw it counts too.
+#[derive(Default)]
+pub struct SecureSeen {
+    last: Option<Instant>,
+}
+
+impl SecureSeen {
+    /// `before` and `after` are the answers asked at the start and at the end of one look, and `now` is the end.
+    pub fn judge(&mut self, before: bool, after: bool, now: Instant) -> bool {
+        if before || after {
+            self.last = Some(now);
+            return true;
+        }
+        self.last.is_some_and(|t| now.saturating_duration_since(t) < SECURE_GRACE)
+    }
+}
 
 impl Window {
     fn painted(&self, least: (usize, usize)) -> bool {

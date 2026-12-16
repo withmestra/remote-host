@@ -864,3 +864,29 @@ fn status_ended_says_who_closed_a_session() {
     assert!(got.ends_with("ok\n"));
     assert!(!control::answer("STATUS", 1_000, &spy).contains("ended"), "a Player that did not ask is sent none");
 }
+
+#[test]
+fn a_look_made_as_windows_switches_to_or_from_its_secure_desktop_is_not_a_hidden_banner() {
+    use crate::notice::{SecureSeen, Seen, Window, Look, SECURE_GRACE};
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut s = SecureSeen::default();
+    assert!(!s.judge(false, false, t), "an ordinary look, with none before it");
+    assert!(s.judge(false, true, t + Duration::from_secs(1)), "it came up during the look: the first question said no, the last said yes");
+    assert!(s.judge(false, false, t + Duration::from_secs(1) + SECURE_GRACE / 2), "the next look, as it goes back: the banner is still unpainted");
+    assert!(!s.judge(false, false, t + Duration::from_secs(1) + SECURE_GRACE), "later, a banner that is hidden is hidden");
+    assert!(s.judge(true, true, t + Duration::from_secs(5)), "on it");
+    // The look that was logged: the banner blank, windows over it, and nothing said of the desktop.
+    let w = Window {
+        answers: true,
+        visible: true,
+        at: [622, 713, 1010, 754],
+        screen: [0, 0, 1024, 768],
+        above: vec![[0, 0, 1024, 768]],
+        painted: (0, 96),
+        moved: false,
+    };
+    let look = |secure| Seen { secure, running: true, window: Some(w.clone()) }.judge();
+    assert_eq!(look(false), Look::Hidden, "an ordinary window over a blank banner is still a hidden banner");
+    assert_eq!(look(true), Look::Shown);
+}
