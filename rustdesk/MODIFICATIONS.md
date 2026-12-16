@@ -48,6 +48,9 @@ change set is the difference from it.
   desktop is asked at the start and the end of a look, and for half a second after; such a look is neutral, neither adding to the time the
   notice was unseen nor taking any off, and one that found it hidden is logged and counted as a hidden look (`mestra-host/src/notice.rs`,
   `src/mestra/notice_win.rs`).
+- Held keys and buttons: the release at a session's end first switches to the desktop that has the input and forgets only what it let go of;
+  an input two sessions hold goes with the last of them; buttons have the stuck-input timeout keys have; `--server` lets go of modifiers and
+  buttons left by a crash when it starts; one connection can hold only 64 inputs (`mestra-host/src/held.rs`, `src/server/input_service.rs`).
 - A touch pinch from a viewer is refused: it pressed Ctrl with no record of it (`src/server/input_service.rs`).
 - The installer no longer fails when one of the host's processes ends by itself just before it stops it (`deploy/install-lib.ps1`, `deploy/install-mestra-remote.ps1`).
 - **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side

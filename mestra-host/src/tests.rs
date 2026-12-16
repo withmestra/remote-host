@@ -785,25 +785,94 @@ fn a_view_starts_no_whiteboard() {
 #[test]
 fn a_session_that_ends_lets_go_of_every_key_and_button_it_holds_and_only_those() {
     use crate::held::Held;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let t = Instant::now();
     let (mut keys, mut buttons) = (Held::<u64>::default(), Held::<u8>::default());
     // Session 1 holds Ctrl and A and the left button; session 2 holds Shift and the right button.
     for k in [17, 65] {
-        keys.press(1, k, t);
+        assert_eq!(keys.press(1, k, t), None);
     }
-    keys.press(2, 16, t);
-    buttons.press(1, 1, t);
-    buttons.press(2, 2, t);
-    keys.press(1, 65, t + Duration::from_secs(1)); // a repeat of A
-    keys.release(&17); // Ctrl let go in the ordinary way
-    keys.press(1, 17, t);
-    let (mut k, b) = (keys.take_conn(1), buttons.take_conn(1));
+    let _ = keys.press(2, 16, t);
+    let _ = buttons.press(1, 1, t);
+    let _ = buttons.press(2, 2, t);
+    keys.release(1, &17); // Ctrl let go in the ordinary way
+    let _ = keys.press(1, 17, t);
+    let (mut k, b) = (keys.end_conn(1), buttons.end_conn(1));
     k.sort();
-    assert_eq!((k, b), (vec![17, 65], vec![1]), "all of session 1's, at once");
-    assert_eq!(keys.take_conn(1), Vec::<u64>::new(), "and let go of once");
+    assert_eq!((k.clone(), b.clone()), (vec![17, 65], vec![1]), "all of session 1's, at once");
+    for k in &k {
+        keys.done(1, k);
+    }
+    for b in &b {
+        buttons.done(1, b);
+    }
+    assert_eq!(keys.end_conn(1), Vec::<u64>::new(), "and let go of once");
     assert_eq!((keys.take_all(), buttons.take_all()), (vec![16], vec![2]), "session 2's stayed until it ended");
     assert!(keys.is_empty() && buttons.is_empty());
+}
+
+/// There is one Ctrl: held by two sessions it is down until the last lets go or ends, whichever order they end in.
+#[test]
+fn a_key_two_sessions_hold_stays_down_until_the_last_of_them_lets_go_or_ends() {
+    use crate::held::Held;
+    use std::time::Instant;
+    let t = Instant::now();
+    for (first, second) in [(1, 2), (2, 1)] {
+        let mut keys = Held::<u64>::default();
+        let _ = keys.press(1, 17, t);
+        let _ = keys.press(2, 17, t);
+        assert_eq!(keys.end_conn(first), Vec::<u64>::new(), "the other still holds it: {first} first");
+        assert!(!keys.is_empty());
+        let last = keys.end_conn(second);
+        assert_eq!(last, [17], "it goes with the last one");
+        keys.done(second, &17);
+        assert!(keys.is_empty());
+        // And by letting go: the second to let go is the last.
+        let _ = keys.press(1, 17, t);
+        let _ = keys.press(2, 17, t);
+        keys.release(first, &17);
+        assert!(!keys.is_empty());
+        keys.release(second, &17);
+        assert!(keys.is_empty());
+    }
+}
+
+/// One that could not be let go of stays recorded, for the timeout to try again.
+#[test]
+fn an_input_that_could_not_be_let_go_of_stays_recorded() {
+    use crate::held::Held;
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut b = Held::<u8>::default();
+    let _ = b.press(1, 1, t);
+    assert_eq!(b.end_conn(1), [1]); // the caller tries, and fails: no `done`
+    assert!(!b.is_empty());
+    assert_eq!(b.older_than(t + Duration::from_secs(360), Duration::from_secs(360)), [1], "found by the backstop");
+    b.clear(&1);
+    assert!(b.is_empty());
+}
+
+/// A viewer can send key-downs for any number of characters and let go of none.
+#[test]
+fn a_connection_holds_only_so_many_inputs_and_the_oldest_is_let_go_of() {
+    use crate::held::{Held, MAX_PER_CONN};
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut keys = Held::<u64>::default();
+    for i in 0..MAX_PER_CONN as u64 {
+        assert_eq!(keys.press(1, i, t + Duration::from_millis(i)), None);
+    }
+    assert_eq!(keys.press(1, 1000, t + Duration::from_secs(1)), Some(0), "the one held longest");
+    assert_eq!(keys.press(1, 5, t + Duration::from_secs(2)), None, "a repeat is not a new one");
+    assert_eq!(keys.end_conn(1).len(), MAX_PER_CONN, "and the record stayed at its limit");
+    // One that another session holds is only given up by this one.
+    let mut shared = Held::<u64>::default();
+    let _ = shared.press(2, 7, t);
+    let _ = shared.press(1, 7, t);
+    for i in 100..100 + MAX_PER_CONN as u64 {
+        assert_ne!(shared.press(1, i, t + Duration::from_secs(1)), Some(7));
+    }
+    assert_eq!(shared.end_conn(2), [7], "session 1 gave it up, so session 2 is the last that holds it");
 }
 
 #[test]
@@ -812,9 +881,9 @@ fn a_press_the_viewer_never_let_go_is_found_by_its_age_and_a_repeat_does_not_ren
     use std::time::{Duration, Instant};
     let t = Instant::now();
     let mut keys = Held::<u64>::default();
-    keys.press(1, 65, t);
-    keys.press(1, 65, t + Duration::from_secs(300));
-    keys.press(1, 66, t + Duration::from_secs(300));
+    let _ = keys.press(1, 65, t);
+    let _ = keys.press(1, 65, t + Duration::from_secs(300));
+    let _ = keys.press(1, 66, t + Duration::from_secs(300));
     assert_eq!(keys.older_than(t + Duration::from_secs(360), Duration::from_secs(360)), vec![65]);
 }
 

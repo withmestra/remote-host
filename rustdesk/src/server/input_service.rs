@@ -502,6 +502,8 @@ lazy_static::lazy_static! {
     // What sessions hold down (`mestra_host::held`): keys, and mouse buttons by their protocol number. Each is let go of at once
     // when its session ends (`release_conn_input`); a key left to the timeout waited six minutes, and a button was never let go.
     static ref KEYS_DOWN: Arc<Mutex<mestra_host::held::Held<KeysDown>>> = Default::default();
+    // Keys a connection held more of than it may; let go of by the next `release_conn_input` or timeout.
+    static ref EVICTED: Mutex<Vec<KeysDown>> = Default::default();
     static ref BUTTONS_DOWN: Arc<Mutex<mestra_host::held::Held<i32>>> = Default::default();
     static ref LATEST_PEER_INPUT_CURSOR: Arc<Mutex<Input>> = Default::default();
     static ref LATEST_SYS_CURSOR_POS: Arc<Mutex<(Option<Instant>, (i32, i32))>> = Arc::new(Mutex::new((None, (INVALID_CURSOR_POS, INVALID_CURSOR_POS))));
@@ -939,6 +941,7 @@ pub fn handle_pointer(evt: &PointerDeviceEvent, conn: i32) {
 }
 
 pub fn fix_key_down_timeout_loop() {
+    release_left_over_input();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(10_000));
         fix_key_down_timeout(false);
@@ -1007,24 +1010,67 @@ pub fn release_device_modifiers() {
     }
 }
 
+/// Lets go of a key. False when it can be seen still to be down (only a modifier can be seen), so that the record of it is kept.
 #[inline]
-fn release_record_key(record_key: KeysDown) {
-    let func = move || match record_key {
-        KeysDown::RdevKey(raw_key) => {
-            simulate_(&EventType::KeyRelease(RdevKey::RawKey(raw_key)));
-        }
-        KeysDown::EnigoKey(key) => {
-            if let Some(key) = record_key_to_key(key) {
-                ENIGO.lock().unwrap().key_up(key);
+fn release_record_key(record_key: KeysDown) -> bool {
+    let func = move || -> bool {
+        match record_key {
+            KeysDown::RdevKey(raw_key) => {
+                simulate_(&EventType::KeyRelease(RdevKey::RawKey(raw_key)));
+                true
+            }
+            KeysDown::EnigoKey(key) => {
+                let Some(key) = record_key_to_key(key) else { return true };
+                let mut en = ENIGO.lock().unwrap();
+                en.key_up(key);
                 log::debug!("Fixed {:?} timeout", key);
+                let modifier = matches!(
+                    key,
+                    Key::Shift | Key::Control | Key::Alt | Key::Meta | Key::RightShift | Key::RightControl | Key::RightAlt | Key::RWin
+                );
+                !(modifier && get_modifier_state(key, &mut en))
             }
         }
     };
 
     #[cfg(target_os = "macos")]
-    QUEUE.exec_async(func);
+    {
+        QUEUE.exec_async(func);
+        true
+    }
     #[cfg(not(target_os = "macos"))]
-    func();
+    func()
+}
+
+/// Whether the mouse button is down on the PC now (Windows only; elsewhere it can't be seen, and is taken as up).
+fn button_is_down(button: MouseButton) -> bool {
+    #[cfg(windows)]
+    // SAFETY: a plain query.
+    unsafe {
+        use winapi::um::winuser::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+        let vk = match button {
+            MouseButton::Left => VK_LBUTTON,
+            MouseButton::Right => VK_RBUTTON,
+            MouseButton::Middle => VK_MBUTTON,
+            MouseButton::Back => VK_XBUTTON1,
+            MouseButton::Forward => VK_XBUTTON2,
+            _ => return false,
+        };
+        (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = button;
+        false
+    }
+}
+
+/// Lets go of a mouse button. False when it is seen still to be down.
+fn release_button(button: i32) -> bool {
+    let Some(button) = mouse_button(button) else { return true };
+    let mut en = ENIGO.lock().unwrap();
+    en.mouse_up(button);
+    !button_is_down(button)
 }
 
 thread_local! {
@@ -1033,6 +1079,10 @@ thread_local! {
 }
 
 /// Called by a connection's input thread, so that what it presses is recorded as that connection's.
+///
+/// Only the connection's own input thread sets it, in this process. Input from any other thread or process is recorded under connection 0,
+/// which no session ends: the portable-service helper (a separate process) would be one, and `--portable-service` is refused in this build
+/// (`core_main.rs`), so nothing goes that way. If it is ever turned on again, its keys and buttons are not let go of when a session ends.
 pub fn set_input_conn(conn: i32) {
     INPUT_CONN.with(|c| c.set(conn));
 }
@@ -1048,23 +1098,53 @@ fn mouse_button(button: i32) -> Option<MouseButton> {
     }
 }
 
-/// A session ended, for whatever reason: lets go at once of every key and mouse button this connection still holds. Run on the
-/// connection's input thread, after the input it had already been sent, so nothing it sent can be pressed after.
+/// A session ended, for whatever reason: lets go at once of every key and mouse button this connection still holds, and that no other
+/// session holds. Run on the connection's input thread, after the input it had already been sent, so nothing it sent can be pressed after.
 pub fn release_conn_input(conn: i32) {
-    let keys = KEYS_DOWN.lock().unwrap().take_conn(conn);
-    let buttons = BUTTONS_DOWN.lock().unwrap().take_conn(conn);
+    // On the desktop that has the input, as every injection is: a release that goes to the one a Ctrl+Alt+Del or a prompt has just left
+    // does not land.
+    #[cfg(windows)]
+    crate::platform::windows::try_change_desktop();
+    let keys = KEYS_DOWN.lock().unwrap().end_conn(conn);
+    let buttons = BUTTONS_DOWN.lock().unwrap().end_conn(conn);
     if !keys.is_empty() || !buttons.is_empty() {
         log::info!("Session ended: letting go of {} keys and {} mouse buttons", keys.len(), buttons.len());
     }
+    // Only what was let go of is forgotten: one that is still down stays recorded, and the timeout tries again.
     for record_key in keys {
+        if release_record_key(record_key) {
+            KEYS_DOWN.lock().unwrap().done(conn, &record_key);
+        } else {
+            log::warn!("A key of the session that ended is still down");
+        }
+    }
+    for button in buttons {
+        if release_button(button) {
+            BUTTONS_DOWN.lock().unwrap().done(conn, &button);
+        } else {
+            log::warn!("A mouse button of the session that ended is still down");
+        }
+    }
+    release_evicted();
+}
+
+/// Keys a connection held more of than it may, to be let go of ([`record_pressed_key`] can't, as it is called with the keyboard locked).
+fn release_evicted() {
+    let evicted = std::mem::take(&mut *EVICTED.lock().unwrap());
+    for record_key in evicted {
         release_record_key(record_key);
     }
-    if !buttons.is_empty() {
-        let mut en = ENIGO.lock().unwrap();
-        for button in buttons {
-            if let Some(button) = mouse_button(button) {
-                en.mouse_up(button);
-            }
+}
+
+/// At the start of `--server`: whatever a `--server` that crashed left pressed is let go of. Modifiers, and mouse buttons that are down.
+pub fn release_left_over_input() {
+    #[cfg(windows)]
+    crate::platform::windows::try_change_desktop();
+    release_device_modifiers();
+    for button in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_WHEEL, MOUSE_BUTTON_BACK, MOUSE_BUTTON_FORWARD] {
+        if mouse_button(button).is_some_and(button_is_down) {
+            log::info!("A mouse button was down at the start: let go");
+            release_button(button);
         }
     }
 }
@@ -1077,16 +1157,23 @@ fn fix_key_down_timeout(force: bool) {
         for record_key in keys {
             release_record_key(record_key);
         }
-        let mut en = ENIGO.lock().unwrap();
-        for button in buttons.into_iter().filter_map(mouse_button) {
-            en.mouse_up(button);
+        for button in buttons {
+            release_button(button);
         }
         return;
     }
-    let stuck = KEYS_DOWN.lock().unwrap().older_than(Instant::now(), std::time::Duration::from_millis(360_000));
+    release_evicted();
+    let (now, after) = (Instant::now(), std::time::Duration::from_millis(360_000));
+    let stuck = KEYS_DOWN.lock().unwrap().older_than(now, after);
     for record_key in stuck {
-        record_pressed_key(record_key, false);
+        KEYS_DOWN.lock().unwrap().clear(&record_key);
         release_record_key(record_key);
+    }
+    // A mouse button as well: it was never let go of by the timeout.
+    let stuck = BUTTONS_DOWN.lock().unwrap().older_than(now, after);
+    for button in stuck {
+        BUTTONS_DOWN.lock().unwrap().clear(&button);
+        release_button(button);
     }
 }
 
@@ -1427,13 +1514,13 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         MOUSE_TYPE_DOWN => {
             if let Some(button) = mouse_button(buttons) {
                 // Recorded before it is pressed: a session that ends in between still lets go of it.
-                BUTTONS_DOWN.lock().unwrap().press(conn, buttons, Instant::now());
+                let _ = BUTTONS_DOWN.lock().unwrap().press(conn, buttons, Instant::now()); // five buttons can't pass the limit
                 allow_err!(en.mouse_down(button));
             }
         }
         MOUSE_TYPE_UP => {
             if let Some(button) = mouse_button(buttons) {
-                BUTTONS_DOWN.lock().unwrap().release(&buttons);
+                BUTTONS_DOWN.lock().unwrap().release(conn, &buttons);
                 en.mouse_up(button);
             }
         }
@@ -2133,10 +2220,16 @@ fn release_keys(en: &mut Enigo, to_release: &Vec<Key>) {
 
 fn record_pressed_key(record_key: KeysDown, down: bool) {
     let mut key_down = KEYS_DOWN.lock().unwrap();
+    let conn = INPUT_CONN.with(|c| c.get());
     if down {
-        key_down.press(INPUT_CONN.with(|c| c.get()), record_key, Instant::now());
+        if let Some(over) = key_down.press(conn, record_key, Instant::now()) {
+            let mut evicted = EVICTED.lock().unwrap();
+            if evicted.len() < 1024 {
+                evicted.push(over);
+            }
+        }
     } else {
-        key_down.release(&record_key);
+        key_down.release(conn, &record_key);
     }
 }
 
