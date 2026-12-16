@@ -502,7 +502,10 @@ lazy_static::lazy_static! {
     static ref ENIGO: Arc<Mutex<Enigo>> = {
         Arc::new(Mutex::new(Enigo::new()))
     };
-    static ref KEYS_DOWN: Arc<Mutex<HashMap<KeysDown, Instant>>> = Default::default();
+    // What sessions hold down (`mestra_host::held`): keys, and mouse buttons by their protocol number. Each is let go of at once
+    // when its session ends (`release_conn_input`); a key left to the timeout waited six minutes, and a button was never let go.
+    static ref KEYS_DOWN: Arc<Mutex<mestra_host::held::Held<KeysDown>>> = Default::default();
+    static ref BUTTONS_DOWN: Arc<Mutex<mestra_host::held::Held<i32>>> = Default::default();
     static ref LATEST_PEER_INPUT_CURSOR: Arc<Mutex<Input>> = Default::default();
     static ref LATEST_SYS_CURSOR_POS: Arc<Mutex<(Option<Instant>, (i32, i32))>> = Arc::new(Mutex::new((None, (INVALID_CURSOR_POS, INVALID_CURSOR_POS))));
     // Track connections that are currently using relative mouse movement.
@@ -1027,19 +1030,66 @@ fn release_record_key(record_key: KeysDown) {
     func();
 }
 
-fn fix_key_down_timeout(force: bool) {
-    let key_down = KEYS_DOWN.lock().unwrap();
-    if key_down.is_empty() {
-        return;
-    }
-    let cloned = (*key_down).clone();
-    drop(key_down);
+thread_local! {
+    // The connection whose input this thread plays (each connection has an input thread of its own): who a press belongs to.
+    static INPUT_CONN: std::cell::Cell<i32> = std::cell::Cell::new(0);
+}
 
-    for (record_key, time) in cloned.into_iter() {
-        if force || time.elapsed().as_millis() >= 360_000 {
-            record_pressed_key(record_key, false);
+/// Called by a connection's input thread, so that what it presses is recorded as that connection's.
+pub fn set_input_conn(conn: i32) {
+    INPUT_CONN.with(|c| c.set(conn));
+}
+
+fn mouse_button(button: i32) -> Option<MouseButton> {
+    match button {
+        MOUSE_BUTTON_LEFT => Some(MouseButton::Left),
+        MOUSE_BUTTON_RIGHT => Some(MouseButton::Right),
+        MOUSE_BUTTON_WHEEL => Some(MouseButton::Middle),
+        MOUSE_BUTTON_BACK => Some(MouseButton::Back),
+        MOUSE_BUTTON_FORWARD => Some(MouseButton::Forward),
+        _ => None,
+    }
+}
+
+/// A session ended, for whatever reason: lets go at once of every key and mouse button this connection still holds. Run on the
+/// connection's input thread, after the input it had already been sent, so nothing it sent can be pressed after.
+pub fn release_conn_input(conn: i32) {
+    let keys = KEYS_DOWN.lock().unwrap().take_conn(conn);
+    let buttons = BUTTONS_DOWN.lock().unwrap().take_conn(conn);
+    if !keys.is_empty() || !buttons.is_empty() {
+        log::info!("Session ended: letting go of {} keys and {} mouse buttons", keys.len(), buttons.len());
+    }
+    for record_key in keys {
+        release_record_key(record_key);
+    }
+    if !buttons.is_empty() {
+        let mut en = ENIGO.lock().unwrap();
+        for button in buttons {
+            if let Some(button) = mouse_button(button) {
+                en.mouse_up(button);
+            }
+        }
+    }
+}
+
+fn fix_key_down_timeout(force: bool) {
+    if force {
+        // The process is exiting: everything goes.
+        let keys = KEYS_DOWN.lock().unwrap().take_all();
+        let buttons = BUTTONS_DOWN.lock().unwrap().take_all();
+        for record_key in keys {
             release_record_key(record_key);
         }
+        let mut en = ENIGO.lock().unwrap();
+        for button in buttons.into_iter().filter_map(mouse_button) {
+            en.mouse_up(button);
+        }
+        return;
+    }
+    let stuck = KEYS_DOWN.lock().unwrap().older_than(Instant::now(), std::time::Duration::from_millis(360_000));
+    for record_key in stuck {
+        record_pressed_key(record_key, false);
+        release_record_key(record_key);
     }
 }
 
@@ -1384,42 +1434,19 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
                 };
             }
         }
-        MOUSE_TYPE_DOWN => match buttons {
-            MOUSE_BUTTON_LEFT => {
-                allow_err!(en.mouse_down(MouseButton::Left));
+        MOUSE_TYPE_DOWN => {
+            if let Some(button) = mouse_button(buttons) {
+                // Recorded before it is pressed: a session that ends in between still lets go of it.
+                BUTTONS_DOWN.lock().unwrap().press(conn, buttons, Instant::now());
+                allow_err!(en.mouse_down(button));
             }
-            MOUSE_BUTTON_RIGHT => {
-                allow_err!(en.mouse_down(MouseButton::Right));
+        }
+        MOUSE_TYPE_UP => {
+            if let Some(button) = mouse_button(buttons) {
+                BUTTONS_DOWN.lock().unwrap().release(&buttons);
+                en.mouse_up(button);
             }
-            MOUSE_BUTTON_WHEEL => {
-                allow_err!(en.mouse_down(MouseButton::Middle));
-            }
-            MOUSE_BUTTON_BACK => {
-                allow_err!(en.mouse_down(MouseButton::Back));
-            }
-            MOUSE_BUTTON_FORWARD => {
-                allow_err!(en.mouse_down(MouseButton::Forward));
-            }
-            _ => {}
-        },
-        MOUSE_TYPE_UP => match buttons {
-            MOUSE_BUTTON_LEFT => {
-                en.mouse_up(MouseButton::Left);
-            }
-            MOUSE_BUTTON_RIGHT => {
-                en.mouse_up(MouseButton::Right);
-            }
-            MOUSE_BUTTON_WHEEL => {
-                en.mouse_up(MouseButton::Middle);
-            }
-            MOUSE_BUTTON_BACK => {
-                en.mouse_up(MouseButton::Back);
-            }
-            MOUSE_BUTTON_FORWARD => {
-                en.mouse_up(MouseButton::Forward);
-            }
-            _ => {}
-        },
+        }
         MOUSE_TYPE_WHEEL | MOUSE_TYPE_TRACKPAD => {
             #[allow(unused_mut)]
             let mut x = -evt.x;
@@ -2129,9 +2156,9 @@ fn release_keys(en: &mut Enigo, to_release: &Vec<Key>) {
 fn record_pressed_key(record_key: KeysDown, down: bool) {
     let mut key_down = KEYS_DOWN.lock().unwrap();
     if down {
-        key_down.insert(record_key, Instant::now());
+        key_down.press(INPUT_CONN.with(|c| c.get()), record_key, Instant::now());
     } else {
-        key_down.remove(&record_key);
+        key_down.release(&record_key);
     }
 }
 

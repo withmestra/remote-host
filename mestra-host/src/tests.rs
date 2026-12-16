@@ -780,3 +780,39 @@ fn a_view_starts_no_whiteboard() {
     let option = &before[before.rfind("o.show_my_cursor.enum_value()").unwrap()..];
     assert!(option.contains("if q != BoolOption::NotSet && self.keyboard {"));
 }
+
+#[test]
+fn a_session_that_ends_lets_go_of_every_key_and_button_it_holds_and_only_those() {
+    use crate::held::Held;
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let (mut keys, mut buttons) = (Held::<u64>::default(), Held::<u8>::default());
+    // Session 1 holds Ctrl and A and the left button; session 2 holds Shift and the right button.
+    for k in [17, 65] {
+        keys.press(1, k, t);
+    }
+    keys.press(2, 16, t);
+    buttons.press(1, 1, t);
+    buttons.press(2, 2, t);
+    keys.press(1, 65, t + Duration::from_secs(1)); // a repeat of A
+    keys.release(&17); // Ctrl let go in the ordinary way
+    keys.press(1, 17, t);
+    let (mut k, b) = (keys.take_conn(1), buttons.take_conn(1));
+    k.sort();
+    assert_eq!((k, b), (vec![17, 65], vec![1]), "all of session 1's, at once");
+    assert_eq!(keys.take_conn(1), Vec::<u64>::new(), "and let go of once");
+    assert_eq!((keys.take_all(), buttons.take_all()), (vec![16], vec![2]), "session 2's stayed until it ended");
+    assert!(keys.is_empty() && buttons.is_empty());
+}
+
+#[test]
+fn a_press_the_viewer_never_let_go_is_found_by_its_age_and_a_repeat_does_not_renew_it() {
+    use crate::held::Held;
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut keys = Held::<u64>::default();
+    keys.press(1, 65, t);
+    keys.press(1, 65, t + Duration::from_secs(300));
+    keys.press(1, 66, t + Duration::from_secs(300));
+    assert_eq!(keys.older_than(t + Duration::from_secs(360), Duration::from_secs(360)), vec![65]);
+}

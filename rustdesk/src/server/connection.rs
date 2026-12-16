@@ -279,6 +279,8 @@ enum MessageInput {
     Pointer((PointerDeviceEvent, i32)),
     BlockOn,
     BlockOff,
+    /// The session is over: let go of every key and mouse button it holds. After the input already sent, as the queue is in order.
+    End,
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
@@ -761,7 +763,7 @@ impl Connection<'_> {
         conn.stream.give_up_when(crate::mestra::ending::of(id));
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned, id));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -1230,8 +1232,9 @@ impl Connection<'_> {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender, conn_id: i32) {
         let mut block_input_mode = false;
+        set_input_conn(conn_id);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -1268,6 +1271,7 @@ impl Connection<'_> {
                     MessageInput::Pointer((msg, id)) => {
                         handle_pointer(&msg, id);
                     }
+                    MessageInput::End => release_conn_input(conn_id),
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
                         if ok {
@@ -1303,6 +1307,8 @@ impl Connection<'_> {
                 }
             }
         }
+        // The connection is gone: whatever it still holds, in case nothing sent End.
+        release_conn_input(conn_id);
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
         log::debug!("Input thread exited");
@@ -5192,6 +5198,8 @@ impl Connection<'_> {
         // But it's not necessary now and we have to consider two audio services(client, server).
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
+        // Whatever the reason (Mestra, the viewer, a limit, idle, "End now", a dropped link): let go of what it held now, not at the timeout.
+        self.tx_input.send(MessageInput::End).ok();
         // Mestra Remote: the PC is never locked at the end of a session, whatever the viewer asks: the lock screen would cover the Player.
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let data = if self.chat_unanswered || self.file_transferred && cfg!(feature = "flutter") {

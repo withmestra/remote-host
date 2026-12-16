@@ -5,12 +5,14 @@
 //! * [`login`]: the one decision for a login request. No password, no address book, no token: a valid Mestra ticket or nothing.
 //! * [`notice`]: the "being viewed" hook. No window lives here.
 //! * [`hostkey`]: the public key file the Player reads after an install.
+//! * [`held`]: the keys and mouse buttons a session has down, let go of when it ends.
 //! * [`sessions`]: the open sessions and why each was ended.
 //! * [`watch`]: sessions end when the Player has gone quiet.
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod control;
+pub mod held;
 pub mod hostkey;
 pub mod login;
 pub mod notice;

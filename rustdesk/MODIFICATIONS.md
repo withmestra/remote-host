@@ -39,6 +39,9 @@ change set is the difference from it.
   the last picture of RustDesk's logo, in the unused windows, is blank (`src/ui.rs`); a notice that looks blank with
   no window over it, or that moves while the host looks at it, is looked at once more after 100 ms, and each time one was hidden or gone is in
   the log (`mestra-host/src/notice.rs`, `src/mestra/notice_win.rs`).
+- **17 December, 1.5.5-mestra.3.** When a session ends, for any reason, every key and mouse button it holds is let go of at once, where a key
+  waited for a six-minute timeout and a button was never let go (`mestra-host/src/held.rs`, `src/server/input_service.rs`,
+  `src/server/connection.rs`).
 - **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side
   (`src/client*`), its updater (`src/updater*`), LAN discovery (`src/lan.rs`), the direct server in `src/rendezvous_mediator.rs` and the web
   console's client (`src/hbbs_http*`), which has no server to ask. `--cm` and `--whiteboard` return at once. `libs/remote_printer` and
