@@ -318,12 +318,9 @@ pub enum Look {
     Silent,
     /// Its process or its window is gone.
     Gone,
-    /// Windows shows its secure desktop, or did a moment ago: the look says nothing either way. It neither adds to the time the banner was
-    /// unseen nor takes any off, so that ending and starting the secure desktop again and again gains nothing.
+    /// Windows shows its secure desktop: the look says nothing either way. It neither adds to the time the banner was unseen nor takes any
+    /// off, so that ending and starting the secure desktop again and again gains nothing.
     Passing,
-    /// As [`Look::Passing`], but the banner would have been judged hidden by an ordinary window. It is said and counted as a hidden look, so
-    /// that a visit's notice rule sees it; it adds nothing to the unseen time.
-    PassingHidden,
 }
 
 /// A rectangle in pixels: left, top, right, bottom.
@@ -437,8 +434,11 @@ impl Seen {
         if self.secure {
             return Look::Passing; // the user's desktop, where it is, is not the one on the screen
         }
+        // Just after it, the user's desktop may not be painted yet: a look that finds the banner hidden is a hidden look like any other (said,
+        // counted, raised, added to the unseen time, and the session ended for it), at the cost of a look that finds it well being neutral.
+        // So a loop that goes back to the secure desktop within the grace can't keep the banner covered without end.
         match (self.ordinary(w), self.lingering) {
-            (Look::Hidden, true) => Look::PassingHidden,
+            (Look::Hidden, _) => Look::Hidden,
             (_, true) => Look::Passing,
             (look, false) => look,
         }
@@ -547,7 +547,7 @@ impl<B> Up<B> {
         if look == Look::Passing {
             return None; // says nothing of the looks before it, or after
         }
-        if matches!(look, Look::Hidden | Look::Gone | Look::PassingHidden) {
+        if matches!(look, Look::Hidden | Look::Gone) {
             self.hidden += 1;
             self.missed.times += u32::from(self.hidden == 1);
             self.missed.in_a_row = self.missed.in_a_row.max(self.hidden);
@@ -572,7 +572,7 @@ impl<B> Up<B> {
             }
             Look::Silent => self.silent += since,
             Look::Hidden | Look::Gone => self.unseen += since,
-            Look::Passing | Look::PassingHidden => {}
+            Look::Passing => {}
         }
         if look != was {
             self.same = None;
@@ -721,8 +721,8 @@ impl<L: BannerLauncher> NoticeSink for BannerSink<L> {
                 u.moved = false;
                 continue;
             }
-            if matches!(look, Look::Passing | Look::PassingHidden) {
-                continue; // it is not asked to move, or raised, or ended for what the secure desktop shows
+            if look == Look::Passing {
+                continue; // on the secure desktop: it is not asked to move, or raised, or ended for what that shows
             }
             // One that is sent to the other edge for the first time is looked at there too, however late this look came.
             let first = moves.is_some() && !u.moved;
@@ -1168,7 +1168,7 @@ mod tests {
         let mut ended = None;
         'cycles: for _ in 0..50 {
             // Four looks over the covered notice, then two on the secure desktop, then two just after it, still covered.
-            for look in [Look::Hidden; 4].into_iter().chain([Look::Passing; 2]).chain([Look::PassingHidden; 2]) {
+            for look in [Look::Hidden; 4].into_iter().chain([Look::Passing; 2]).chain([Look::Hidden; 2]) {
                 *f.seen.lock().unwrap() = Some(look);
                 at += Duration::from_millis(250);
                 if look == Look::Hidden {
@@ -1182,6 +1182,48 @@ mod tests {
         }
         let ended = ended.expect("the session ends");
         assert!(ended <= 2_250, "ended after {ended} ms of looks that found it hidden");
+    }
+
+    /// When the session ends, counting looks 250 ms apart, for a run of looks (`None`: it never ends).
+    fn ends_at(looks: impl Iterator<Item = Look>) -> Option<usize> {
+        let f = Fake::default();
+        let s = BannerSink::new(f.clone());
+        let mut at = Instant::now();
+        assert!(s.session_started([1; 16], notice()));
+        for (i, look) in looks.enumerate() {
+            *f.seen.lock().unwrap() = Some(look);
+            at += Duration::from_millis(250);
+            if !s.check(at).end.is_empty() {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Every run of looks up to six long, repeated: the session ends no later than at f4553d66, where a look on the secure desktop counted as
+    /// seen and one just after it was judged as any other.
+    #[test]
+    fn no_mix_of_looks_on_and_after_the_secure_desktop_keeps_a_covered_notice_up_longer_than_before() {
+        use Look::{Hidden, Passing, Shown};
+        let before = |l: Look| if l == Passing { Shown } else { l };
+        let kinds = [Shown, Hidden, Passing];
+        let mut runs = 0;
+        for len in 1..=7u32 {
+            for n in 0..3usize.pow(len) {
+                let pattern: Vec<Look> = (0..len).map(|i| kinds[n / 3usize.pow(i) % 3]).collect();
+                let run = |map: &dyn Fn(Look) -> Look| ends_at(pattern.iter().cycle().take(200).map(|l| map(*l)));
+                let (now, old) = (run(&|l| l), run(&before));
+                assert!(old.is_none_or(|o| now.is_some_and(|n| n <= o)), "{pattern:?}: now {now:?}, before {old:?}");
+                runs += 1;
+            }
+        }
+        assert!(runs > 3_000, "{runs}");
+        // The loop that stays within the grace: on the secure desktop, then hidden just after it.
+        assert!(ends_at([Passing, Hidden, Hidden].into_iter().cycle().take(200)).is_some());
+        assert!(ends_at([Passing, Hidden].into_iter().cycle().take(200)).is_some());
+        // A look on the secure desktop on its own never ends one, nor does a good session for one honest Ctrl+Alt+Del.
+        assert_eq!(ends_at([Passing].into_iter().cycle().take(200)), None);
+        assert_eq!(ends_at([Shown, Shown, Passing, Hidden, Passing, Shown].into_iter().cycle().take(200)), None);
     }
 
     #[test]
@@ -1332,7 +1374,7 @@ mod tests {
         assert_eq!(seen(&|_, w| w.painted = (0, 0)), Look::Hidden, "it could not be looked at");
         // On Windows' own desktop: shown while it runs and has its window, else gone.
         assert_eq!(seen(&|s, w| (s.secure, w.visible, w.answers) = (true, false, false)), Look::Passing);
-        assert_eq!(seen(&|s, w| (s.lingering, w.painted) = (true, (0, 48))), Look::PassingHidden, "just after it, blank");
+        assert_eq!(seen(&|s, w| (s.lingering, w.painted) = (true, (0, 48))), Look::Hidden, "just after it, blank");
         assert_eq!(seen(&|s, _| s.lingering = true), Look::Passing, "just after it, and fine");
         assert_eq!(seen(&|s, _| (s.secure, s.running) = (true, false)), Look::Gone);
         assert_eq!(Seen { secure: false, running: true, lingering: false, window: None }.judge(), Look::Gone);

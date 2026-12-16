@@ -44,10 +44,11 @@ change set is the difference from it.
   `src/server/connection.rs`).
 - The host tells the Player, in `STATUS ended`, which sessions the viewer closed itself: the viewer's close reason, as against a dropped link
   (`mestra-host/src/sessions.rs`, `mestra-host/src/control.rs`, `src/mestra/signal.rs`, `src/server/connection.rs`); only the close of the session's
-  desktop connection counts, not a file connection's.
+  desktop connection counts, not a file connection's. Known, low: a viewer that closes and reconnects the same session before the next
+  `STATUS ended`, or Mestra ending the connection that is left, can still read as `viewer`; the Player ignores that code today.
 - A look made while Windows shows its secure desktop, or as it switches to or from it, no longer counts as the notice hidden by a window: the
   desktop is asked at the start and the end of a look, and for half a second after; such a look is neutral, neither adding to the time the
-  notice was unseen nor taking any off, and one that found it hidden is logged and counted as a hidden look (`mestra-host/src/notice.rs`,
+  notice was unseen nor taking any off, and a look just after it that found it hidden is a hidden look like any other (`mestra-host/src/notice.rs`,
   `src/mestra/notice_win.rs`).
 - Held keys and buttons: the release at a session's end first switches to the desktop that has the input and forgets only what it let go of;
   an input two sessions hold goes with the last of them; buttons have the stuck-input timeout keys have; `--server` lets go of modifiers and

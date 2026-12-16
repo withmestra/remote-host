@@ -11,8 +11,7 @@ fn has(src: &str, what: &str) -> bool {
 fn the_notice_is_asked_about_the_secure_desktop_at_both_ends_of_a_look_and_a_passing_one_is_neutral() {
     assert_eq!(NOTICE_WIN.matches("let before = is_secure();").count(), 1, "asked at the start");
     assert!(has(NOTICE_WIN, "secure_now(before, is_secure())"), "and at the end of the look");
-    assert!(has(NOTICE_WIN, "Look::PassingHidden => Some(Look::Hidden)"), "a hidden look just after it is said as hidden, for the visit's rule");
-    assert!(has(NOTICE_WIN, "Look::Shown | Look::Passing => None"), "and a passing one is not said");
+    assert!(has(NOTICE_WIN, "if !matches!(look, Look::Shown | Look::Passing) {"), "a hidden look just after it is said as hidden, a passing one is not said");
 }
 
 const INPUT: &str = include_str!("../../rustdesk/src/server/input_service.rs");

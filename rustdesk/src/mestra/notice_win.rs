@@ -79,15 +79,9 @@ impl BannerLauncher for WinLauncher {
     fn look(&self, banner: &Child) -> Look {
         let seen = on_desktop(|| look_again(|| see(banner)));
         let look = seen.judge();
-        // On the secure desktop (`Passing`) there is nothing to say. A look just after it that found the notice hidden is said as a hidden one,
-        // so that the visit's notice rule counts it, though it adds nothing to the time it was unseen.
-        let name = match look {
-            Look::Shown | Look::Passing => None,
-            Look::PassingHidden => Some(Look::Hidden),
-            l => Some(l),
-        };
-        if let Some(name) = name {
-            hbb_common::throttled_log!(Duration::from_secs(1), warn, "mestra notice: {name:?}: {}", said(&seen));
+        // On the secure desktop (`Passing`) there is nothing to say. A look just after it that found the notice hidden is a hidden look, and said so.
+        if !matches!(look, Look::Shown | Look::Passing) {
+            hbb_common::throttled_log!(Duration::from_secs(1), warn, "mestra notice: {look:?}: {}", said(&seen));
         }
         look
     }
