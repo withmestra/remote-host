@@ -74,3 +74,13 @@ $script:RequiredDocs = @('NOTICE', 'LICENCE', 'SOURCE-OFFER.md', 'MODIFICATIONS.
 function Get-MissingDocs([string]$dir) {
   return @($script:RequiredDocs | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_) -PathType Leaf) -or ((Get-Item -LiteralPath (Join-Path $dir $_)).Length -eq 0) })
 }
+
+# Ends one of our processes by its id. It may have ended by itself since the list it came from was made (the service says "stopped" just
+# before its process goes), and that is not an error. Any other failure, such as a refusal while it is still there, is.
+function Stop-ProcessIfThere([int]$id) {
+  try {
+    Stop-Process -Id $id -Force -ErrorAction Stop
+  } catch {
+    if (Get-Process -Id $id -ErrorAction SilentlyContinue) { throw }
+  }
+}

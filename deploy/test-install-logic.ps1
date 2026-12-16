@@ -37,6 +37,19 @@ Check 'empty key file' (Test-HostKeyFile $k) 'False'
 [IO.File]::WriteAllText($k, "4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8=`n")
 Check 'padded key file' (Test-HostKeyFile $k) 'False'
 Remove-Item -Recurse -Force $d
+# A process that ended by itself before it was stopped is not an error; one that is still there and can't be stopped is.
+$gone = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', 'exit 0' -PassThru
+$gone.WaitForExit()
+$err = $null
+try { Stop-ProcessIfThere $gone.Id } catch { $err = $_ }
+Check 'a process that has ended by itself' ($null -eq $err) 'True'
+$err = $null
+try { Stop-Process -Id $gone.Id -Force -ErrorAction Stop } catch { $err = $_ }
+Check 'plain Stop-Process on it is the error' ($null -ne $err) 'True'
+$live = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -PassThru
+Stop-ProcessIfThere $live.Id
+Start-Sleep -Milliseconds 300
+Check 'a live process is stopped' ($null -eq (Get-Process -Id $live.Id -ErrorAction SilentlyContinue)) 'True'
 function Facts($h) { $f = @{ Exists = $true; IsDir = $true; Reparse = $false; Owner = 'S-1-5-32-544'; Aces = @() }; foreach ($k in $h.Keys) { $f[$k] = $h[$k] }; $f }
 function Ace($sid, $mask, $inheritOnly = $false, $allow = $true) { , @(@{ Allow = $allow; InheritOnly = $inheritOnly; Mask = $mask; Sid = $sid }) }
 Check 'shared folder' (Get-DirProblem (Facts @{ Aces = (Ace 'S-1-5-32-545' 0x1200A9) }) $true) ''
