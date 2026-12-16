@@ -4,9 +4,6 @@ use super::*;
 use crate::input::*;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::whiteboard;
-use base::message_proto::{
-    pointer_device_event::Union::TouchEvent, touch_event::Union::ScaleUpdate,
-};
 #[cfg(target_os = "macos")]
 use dispatch::Queue;
 use enigo::{Enigo, Key, KeyboardControllable, MouseButton, MouseControllable};
@@ -1299,16 +1296,9 @@ pub fn handle_pointer_(evt: &PointerDeviceEvent, conn: i32) {
         return;
     }
 
-    match &evt.union {
-        Some(TouchEvent(evt)) => match &evt.union {
-            Some(ScaleUpdate(_scale_evt)) => {
-                #[cfg(target_os = "windows")]
-                handle_scale(_scale_evt.scale);
-            }
-            _ => {}
-        },
-        _ => {}
-    }
+    // A touch pinch is refused. It pressed Ctrl and held it until a pinch of zero, with no record of the press: a session that ended
+    // in the middle left Ctrl down on the PC. Our viewer sends no touch events (`remote-viewer-shortcuts` has none), so nothing is lost.
+    let _ = evt;
 }
 
 pub fn handle_mouse_(
@@ -1549,18 +1539,6 @@ pub fn handle_mouse_show_cursor_(evt: &MouseEvent, conn: i32, username: String, 
             }
         }
         _ => {}
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn handle_scale(scale: i32) {
-    let mut en = ENIGO.lock().unwrap();
-    if scale == 0 {
-        en.key_up(Key::Control);
-    } else {
-        if en.key_down(Key::Control).is_ok() {
-            en.mouse_scroll_y(scale);
-        }
     }
 }
 
