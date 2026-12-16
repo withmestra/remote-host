@@ -2235,7 +2235,11 @@ fn record_pressed_key(record_key: KeysDown, down: bool) -> bool {
     let mut key_down = KEYS_DOWN.lock().unwrap();
     let conn = INPUT_CONN.with(|c| c.get());
     if down {
-        key_down.press(conn, record_key, Instant::now())
+        let taken = key_down.press(conn, record_key, Instant::now());
+        if !taken {
+            hbb_common::throttled_log!(std::time::Duration::from_secs(10), warn, "A key press was refused: the connection already holds as many as it may");
+        }
+        taken
     } else {
         key_down.release(conn, &record_key);
         true

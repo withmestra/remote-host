@@ -439,6 +439,7 @@ impl Seen {
         // So a loop that goes back to the secure desktop within the grace can't keep the banner covered without end.
         match (self.ordinary(w), self.lingering) {
             (Look::Hidden, _) => Look::Hidden,
+            (Look::Silent, true) => Look::Silent, // a frozen banner still counts toward its limit
             (_, true) => Look::Passing,
             (look, false) => look,
         }
@@ -1204,20 +1205,20 @@ mod tests {
     /// seen and one just after it was judged as any other.
     #[test]
     fn no_mix_of_looks_on_and_after_the_secure_desktop_keeps_a_covered_notice_up_longer_than_before() {
-        use Look::{Hidden, Passing, Shown};
+        use Look::{Hidden, Passing, Shown, Silent};
         let before = |l: Look| if l == Passing { Shown } else { l };
-        let kinds = [Shown, Hidden, Passing];
+        let kinds = [Shown, Hidden, Passing, Silent];
         let mut runs = 0;
-        for len in 1..=7u32 {
-            for n in 0..3usize.pow(len) {
-                let pattern: Vec<Look> = (0..len).map(|i| kinds[n / 3usize.pow(i) % 3]).collect();
+        for len in 1..=6u32 {
+            for n in 0..4usize.pow(len) {
+                let pattern: Vec<Look> = (0..len).map(|i| kinds[n / 4usize.pow(i) % 4]).collect();
                 let run = |map: &dyn Fn(Look) -> Look| ends_at(pattern.iter().cycle().take(200).map(|l| map(*l)));
                 let (now, old) = (run(&|l| l), run(&before));
                 assert!(old.map_or(true, |o| now.is_some_and(|n| n <= o)), "{pattern:?}: now {now:?}, before {old:?}");
                 runs += 1;
             }
         }
-        assert!(runs > 3_000, "{runs}");
+        assert!(runs > 5_000, "{runs}");
         // The loop that stays within the grace: on the secure desktop, then hidden just after it.
         assert!(ends_at([Passing, Hidden, Hidden].into_iter().cycle().take(200)).is_some());
         assert!(ends_at([Passing, Hidden].into_iter().cycle().take(200)).is_some());
@@ -1376,6 +1377,7 @@ mod tests {
         assert_eq!(seen(&|s, w| (s.secure, w.visible, w.answers) = (true, false, false)), Look::Passing);
         assert_eq!(seen(&|s, w| (s.lingering, w.painted) = (true, (0, 48))), Look::Hidden, "just after it, blank");
         assert_eq!(seen(&|s, _| s.lingering = true), Look::Passing, "just after it, and fine");
+        assert_eq!(seen(&|s, w| (s.lingering, w.answers) = (true, false)), Look::Silent, "just after it, and frozen: still counts toward its limit");
         assert_eq!(seen(&|s, _| (s.secure, s.running) = (true, false)), Look::Gone);
         assert_eq!(Seen { secure: false, running: true, lingering: false, window: None }.judge(), Look::Gone);
     }
