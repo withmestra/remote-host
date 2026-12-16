@@ -3000,7 +3000,7 @@ impl Connection<'_> {
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
-                log::info!("receive close reason: {}", s);
+                log::info!("receive close reason: {}", s.chars().take(80).collect::<String>());
                 // Our viewer sends this when its person ends the session or closes the tab; a link that drops sends nothing.
                 if self.authorized {
                     crate::mestra::signal::viewer_closed(self.inner.id());

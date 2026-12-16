@@ -74,3 +74,9 @@ fn only_a_desktop_connection_is_marked_as_the_sessions_main_one_and_the_viewers_
     assert!(has(f, "if self.authorized {") && has(f, "crate::mestra::signal::viewer_closed(self.inner.id());"));
     assert!(has(CONNECTION, "if matches!(kind, SessionKind::Desktop) {"));
 }
+
+#[test]
+fn the_viewers_close_reason_is_logged_cut_short() {
+    assert!(has(CONNECTION, r#"log::info!("receive close reason: {}", s.chars().take(80).collect::<String>());"#));
+    assert!(!has(CONNECTION, r#"log::info!("receive close reason: {}", s);"#));
+}
