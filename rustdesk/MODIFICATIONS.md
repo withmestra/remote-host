@@ -42,6 +42,8 @@ change set is the difference from it.
 - **17 December, 1.5.5-mestra.3.** When a session ends, for any reason, every key and mouse button it holds is let go of at once, where a key
   waited for a six-minute timeout and a button was never let go (`mestra-host/src/held.rs`, `src/server/input_service.rs`,
   `src/server/connection.rs`).
+- The host tells the Player, in `STATUS ended`, which sessions the viewer closed itself: the viewer's close reason, as against a dropped link
+  (`mestra-host/src/sessions.rs`, `mestra-host/src/control.rs`, `src/mestra/signal.rs`, `src/server/connection.rs`).
 - **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side
   (`src/client*`), its updater (`src/updater*`), LAN discovery (`src/lan.rs`), the direct server in `src/rendezvous_mediator.rs` and the web
   console's client (`src/hbbs_http*`), which has no server to ask. `--cm` and `--whiteboard` return at once. `libs/remote_printer` and

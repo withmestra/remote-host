@@ -553,8 +553,9 @@ impl Host for Spy {
     fn sessions(&self) -> Vec<[u8; 16]> {
         self.1.clone()
     }
-    fn ended(&self) -> Vec<[u8; 16]> {
-        self.1[1..].to_vec()
+    fn ended(&self) -> Vec<([u8; 16], &'static str)> {
+        // The second of the vectors' sessions was ended at the screen; one that starts with 0x2b was closed by its viewer.
+        self.1[1..].iter().map(|s| (*s, if s[0] == 0x2b { crate::sessions::VIEWER } else { crate::sessions::SCREEN })).collect()
     }
 }
 
@@ -635,7 +636,7 @@ fn a_session_ended_at_the_screen_is_told_as_that() {
     assert_eq!((r.why(10), r.why(20)), (Some("screen"), None));
     r.end(&a, SCREEN); // pressed again before the connection has closed
     r.unregister(&a, 10);
-    assert_eq!(r.take_ended(), [a]);
+    assert_eq!(r.take_ended(), [(a, SCREEN)]);
     r.end(&a, SCREEN);
     r.end(&b, LIMIT);
     r.end(&b, SCREEN);
@@ -815,4 +816,51 @@ fn a_press_the_viewer_never_let_go_is_found_by_its_age_and_a_repeat_does_not_ren
     keys.press(1, 65, t + Duration::from_secs(300));
     keys.press(1, 66, t + Duration::from_secs(300));
     assert_eq!(keys.older_than(t + Duration::from_secs(360), Duration::from_secs(360)), vec![65]);
+}
+
+/// The viewer's own End, or its tab closing, reaches the host as the viewer's close reason; that is not a link that dropped (which
+/// reaches it as a closed or failed stream), and not the viewer answering the host's own end.
+#[test]
+fn a_session_the_viewer_closed_is_told_as_that_and_a_dropped_link_is_not() {
+    use crate::sessions::{Registry, LIMIT, SCREEN, VIEWER};
+    let (a, b, c, d) = ([1; 16], [2; 16], [3; 16], [4; 16]);
+    let mut r = Registry::default();
+    let now = std::time::Instant::now();
+    for (s, conn) in [(a, 10), (b, 20), (c, 30), (d, 40)] {
+        r.register(s, conn, now);
+    }
+    r.register(a, 11, now); // a also has a file connection
+    r.viewer_closed(10); // a: the viewer closed one of two
+    r.viewer_closed(99); // not a connection of ours
+    r.end(&b, LIMIT);
+    r.viewer_closed(20); // b: the host ended it first
+    r.viewer_closed(30); // c: the viewer closed it
+    // d: the link dropped; nothing is said, only the connection goes
+    for (s, conn) in [(b, 20), (c, 30), (d, 40)] {
+        r.unregister(&s, conn);
+    }
+    assert_eq!(r.take_ended(), [(c, VIEWER)], "a still has a connection open, and only c was the viewer's doing");
+    r.unregister(&a, 10);
+    assert!(r.take_ended().is_empty(), "a's file connection is still open");
+    r.unregister(&a, 11);
+    assert_eq!(r.take_ended(), [(a, VIEWER)], "all of a is gone, and told once");
+    assert!(r.take_ended().is_empty());
+    // At the screen wins over the viewer's reply to it.
+    r.register(a, 12, now);
+    r.end(&a, SCREEN);
+    r.viewer_closed(12); // the viewer sees it is ended and closes too: the host had ended it already
+    r.unregister(&a, 12);
+    assert_eq!(r.take_ended(), [(a, SCREEN)]);
+    assert!(crate::sessions::reason(VIEWER).is_none(), "the Player can't give it");
+}
+
+#[test]
+fn status_ended_says_who_closed_a_session() {
+    let (a, v) = ([0x1b; 16], [0x2b; 16]);
+    let spy = Spy(Default::default(), vec![[0x0b; 16], a, v]);
+    let got = control::answer("STATUS ended", 1_000, &spy);
+    let (ta, tv) = (crate::uuid::text(&a), crate::uuid::text(&v));
+    assert!(got.contains(&format!("ended {ta} screen\n")) && got.contains(&format!("ended {tv} viewer\n")), "{got}");
+    assert!(got.ends_with("ok\n"));
+    assert!(!control::answer("STATUS", 1_000, &spy).contains("ended"), "a Player that did not ask is sent none");
 }

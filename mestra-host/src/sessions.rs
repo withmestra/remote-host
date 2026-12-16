@@ -22,6 +22,10 @@ pub const LOST: &str = REASONS[7];
 /// give, so it is not in [`REASONS`].
 pub const SCREEN: &str = "screen";
 
+/// The viewer closed the session itself (its End, or the tab closed), as against a link that dropped. Told to Mestra by
+/// `STATUS ended`, like [`SCREEN`], and not a reason either: nothing is sent to the viewer.
+pub const VIEWER: &str = "viewer";
+
 /// What the viewer's close reason starts with; the code follows it.
 pub const CLOSED: &str = "Closed by Mestra: ";
 
@@ -38,6 +42,8 @@ pub struct Registry {
     ended: HashMap<i32, &'static str>,
     /// Sessions ended at the screen that no `STATUS ended` has named yet.
     at_screen: HashSet<[u8; 16]>,
+    /// Sessions whose viewer closed them (it sent its close reason) that no `STATUS ended` has named yet.
+    by_viewer: HashSet<[u8; 16]>,
     used: HashMap<[u8; 16], Used>,
 }
 
@@ -114,9 +120,28 @@ impl Registry {
         self.mark(conns, why)
     }
 
-    /// For `STATUS ended`: the sessions ended at the screen since the last one.
-    pub fn take_ended(&mut self) -> Vec<[u8; 16]> {
-        std::mem::take(&mut self.at_screen).into_iter().collect()
+    /// The viewer sent its close reason on this connection: it ended the session, which is not a link that dropped. Nothing for a
+    /// connection that is not open (not logged in) or that was already told to end (the viewer answering our own end is not its choice).
+    pub fn viewer_closed(&mut self, conn: i32) {
+        if self.ended.contains_key(&conn) || self.by_viewer.len() >= MAX_LISTED {
+            return;
+        }
+        if let Some(session) = self.open.iter().find(|(_, c)| c.contains(&conn)).map(|(s, _)| *s) {
+            self.by_viewer.insert(session);
+        }
+    }
+
+    /// For `STATUS ended`: the sessions ended at the screen or by their viewer since the last one, each with the code for it
+    /// ([`SCREEN`] or [`VIEWER`]). One that was both is at the screen. A session with a connection still open is left for a later
+    /// question: the viewer may have closed only one of its connections (a file one).
+    pub fn take_ended(&mut self) -> Vec<([u8; 16], &'static str)> {
+        let screen = std::mem::take(&mut self.at_screen);
+        let mut out: Vec<([u8; 16], &'static str)> = screen.iter().map(|s| (*s, SCREEN)).collect();
+        let open = &self.open;
+        let (done, wait): (HashSet<_>, HashSet<_>) = std::mem::take(&mut self.by_viewer).into_iter().partition(|s| !open.contains_key(s));
+        self.by_viewer = wait;
+        out.extend(done.into_iter().filter(|s| !screen.contains(s)).map(|s| (s, VIEWER)));
+        out
     }
 
     pub fn end_all(&mut self, why: &'static str) -> Vec<i32> {

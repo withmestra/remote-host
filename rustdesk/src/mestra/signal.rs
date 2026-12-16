@@ -55,8 +55,13 @@ pub fn sessions() -> Vec<[u8; 16]> {
     REGISTRY.lock().unwrap().list()
 }
 
-/// The sessions ended at the screen that the Player has not been told of.
-pub fn take_ended() -> Vec<[u8; 16]> {
+/// The viewer sent its close reason on this connection: it ended the session itself (its End, or its tab closing).
+pub fn viewer_closed(conn_id: i32) {
+    REGISTRY.lock().unwrap().viewer_closed(conn_id);
+}
+
+/// The sessions ended at the screen or by their viewer that the Player has not been told of, with the code for each.
+pub fn take_ended() -> Vec<([u8; 16], &'static str)> {
     REGISTRY.lock().unwrap().take_ended()
 }
 

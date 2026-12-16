@@ -2998,6 +2998,10 @@ impl Connection<'_> {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
                 log::info!("receive close reason: {}", s);
+                // Our viewer sends this when its person ends the session or closes the tab; a link that drops sends nothing.
+                if self.authorized {
+                    crate::mestra::signal::viewer_closed(self.inner.id());
+                }
                 self.on_close("Peer close", true).await;
                 raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
                 return false;

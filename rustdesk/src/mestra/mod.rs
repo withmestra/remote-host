@@ -274,7 +274,7 @@ impl Host for LiveHost {
     fn sessions(&self) -> Vec<[u8; 16]> {
         signal::sessions()
     }
-    fn ended(&self) -> Vec<[u8; 16]> {
+    fn ended(&self) -> Vec<([u8; 16], &'static str)> {
         signal::take_ended()
     }
 }

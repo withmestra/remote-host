@@ -14,7 +14,9 @@
 //!                        on-screen notice says; each text as in `notice::Who::decode`
 //! STATUS                 which sessions are open (reads only)
 //! STATUS ended           the same, and an `ended <uuid> screen` line for each session someone at the screen ended since the last such
-//!                        question. A Player from before it asks plain STATUS and is never sent a line it can't read; a host from before it
+//!                        question, and an `ended <uuid> viewer` line for each the viewer closed itself (it sent its close reason: its End, or
+//!                        the tab closing) and that has no connection left open. Any other code is for a later host: read the line, skip the code.
+//!                        A Player from before it asks plain STATUS and is never sent a line it can't read; a host from before it
 //!                        answers `err`, and the Player asks plain STATUS.
 //! ```
 //! The answer ([`answer`]) is `ok` or `err` on a line of its own; STATUS puts one `session <uuid>` line before it for each open
@@ -105,8 +107,8 @@ pub trait Host {
     fn describe(&self, session_id: [u8; 16], d: Details);
     /// The sessions with a connection open now, and any that came and went since the last call.
     fn sessions(&self) -> Vec<[u8; 16]>;
-    /// The sessions ended at the screen since the last call.
-    fn ended(&self) -> Vec<[u8; 16]>;
+    /// The sessions ended at the screen or by their viewer since the last call, each with its code (`sessions::SCREEN`, `sessions::VIEWER`).
+    fn ended(&self) -> Vec<([u8; 16], &'static str)>;
 }
 
 /// Does what the line says and returns the whole answer to write back. A line that is not a command does nothing: `err`.
@@ -130,8 +132,8 @@ pub fn answer(line: &str, now: i64, host: &dyn Host) -> String {
                 out.push_str(&format!("session {}\n", uuid::text(id)));
             }
             if ended {
-                for id in host.ended().iter().take(MAX_LISTED) {
-                    out.push_str(&format!("ended {} {}\n", uuid::text(id), sessions::SCREEN));
+                for (id, how) in host.ended().iter().take(MAX_LISTED) {
+                    out.push_str(&format!("ended {} {}\n", uuid::text(id), how));
                 }
             }
         }
