@@ -80,3 +80,16 @@ fn the_viewers_close_reason_is_logged_cut_short() {
     assert!(has(CONNECTION, r#"log::info!("receive close reason: {}", s.chars().take(80).collect::<String>());"#));
     assert!(!has(CONNECTION, r#"log::info!("receive close reason: {}", s);"#));
 }
+
+#[test]
+fn the_installer_stops_our_processes_by_the_checked_object_and_not_by_a_bare_id() {
+    let installer = include_str!("../../deploy/install-mestra-remote.ps1");
+    assert!(has(installer, "Stop-OurProcess $p.ProcessId $Exe"));
+    assert!(!has(installer, "Stop-Process"), "a reused id could be another program's");
+}
+
+#[test]
+fn the_licence_file_names_the_version_that_is_built() {
+    let version = include_str!("../../rustdesk/Cargo.toml").lines().find_map(|l| l.strip_prefix("version = \"")).unwrap().trim_end_matches('"');
+    assert!(include_str!("../../rustdesk/THIRD-PARTY-LICENCES.txt").contains(&format!("mestra-remote {version}  --")), "{version}");
+}

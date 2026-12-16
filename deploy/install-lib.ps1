@@ -75,12 +75,19 @@ function Get-MissingDocs([string]$dir) {
   return @($script:RequiredDocs | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_) -PathType Leaf) -or ((Get-Item -LiteralPath (Join-Path $dir $_)).Length -eq 0) })
 }
 
-# Ends one of our processes by its id. It may have ended by itself since the list it came from was made (the service says "stopped" just
-# before its process goes), and that is not an error. Any other failure, such as a refusal while it is still there, is.
-function Stop-ProcessIfThere([int]$id) {
+# Ends one of our processes. The list it came from is a moment old: the process may have ended by itself since (the service says "stopped" just
+# before its process goes), and that is not an error; its id may even belong to another program by now, which must be left alone. So the id is
+# looked up once, the process it finds must be the program at $exe, and that same object is the one stopped. Any other failure, such as a refusal
+# while it is still there, is an error. $stop is the way to stop it, so that a test can refuse.
+function Stop-OurProcess([int]$id, [string]$exe, [scriptblock]$stop = { param($p) $p.Kill() }) {
+  $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+  if (-not $p) { return }
+  $path = try { $p.Path } catch { $null }
+  if (-not $path -or $path -ne $exe) { return }
   try {
-    Stop-Process -Id $id -Force -ErrorAction Stop
+    & $stop $p
   } catch {
-    if (Get-Process -Id $id -ErrorAction SilentlyContinue) { throw }
+    $p.Refresh()
+    if (-not $p.HasExited) { throw }
   }
 }

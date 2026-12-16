@@ -53,7 +53,7 @@ change set is the difference from it.
   an input two sessions hold goes with the last of them; buttons have the stuck-input timeout keys have; `--server` lets go of modifiers and
   buttons left by a crash when it starts; one connection can hold only 64 inputs (`mestra-host/src/held.rs`, `src/server/input_service.rs`).
 - A touch pinch from a viewer is refused: it pressed Ctrl with no record of it (`src/server/input_service.rs`).
-- The installer no longer fails when one of the host's processes ends by itself just before it stops it (`deploy/install-lib.ps1`, `deploy/install-mestra-remote.ps1`).
+- The installer no longer fails when one of the host's processes ends by itself just before it stops it (`deploy/install-lib.ps1`, `deploy/install-mestra-remote.ps1`); it stops the process it looked up, and only if it is the host's program.
 - **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side
   (`src/client*`), its updater (`src/updater*`), LAN discovery (`src/lan.rs`), the direct server in `src/rendezvous_mediator.rs` and the web
   console's client (`src/hbbs_http*`), which has no server to ask. `--cm` and `--whiteboard` return at once. `libs/remote_printer` and
