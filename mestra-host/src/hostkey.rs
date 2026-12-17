@@ -21,5 +21,6 @@ pub fn write(dir: &Path, pk: &[u8]) -> io::Result<()> {
     let text = encode(pk).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a 32-byte public key"))?;
     let tmp = dir.join("host.pub.tmp");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, dir.join(FILE))
+    // The Player may have the old file open for a moment, and Windows then refuses the rename: tried again.
+    crate::pids::retry(crate::pids::TRIES, || std::fs::rename(&tmp, dir.join(FILE)), || std::thread::sleep(crate::pids::PAUSE))
 }

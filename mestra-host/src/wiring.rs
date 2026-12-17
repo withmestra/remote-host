@@ -254,3 +254,13 @@ fn a_look_that_was_dropped_unrun_is_made_again_and_never_panics() {
     assert!(has(&on, "Err(_) => continue,"), "it is built again from `f` and sent again");
     assert!(on.find("loop {").unwrap() < on.find("sync_channel(1)").unwrap(), "with a new channel each time");
 }
+
+#[test]
+fn the_nonce_store_lets_go_of_its_file_before_it_replaces_it() {
+    let n = include_str!("../../mestra-ticket/src/nonce.rs");
+    let f = body(n, "fn compact(&mut self)");
+    assert!(f.find("self.file = None;").expect("the handle is dropped") < f.find("Self::rewrite(").expect("then the file is replaced"));
+    assert!(has(&f, "self.compact_due = true;"), "a compaction that fails is owed again, and does not fail the ticket");
+    let r = body(n, "fn redeem(&mut self, nonce: &[u8; 16], expires: i64, now: i64) -> Result<(), NonceError> {\n        let pruned = self.mem.admit(nonce, expires, now)?;\n        self.compact_due");
+    assert!(r.find("file.sync_all()").unwrap() < r.find("self.compact()").unwrap(), "the record is on disk before the file is compacted");
+}

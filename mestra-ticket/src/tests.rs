@@ -570,3 +570,33 @@ fn judged_now_uses_the_mestra_offset_when_fresh() {
     );
     assert_eq!(judged_now(1000, None, 300), (1000, 120));
 }
+
+/// Compaction only tidies: the ticket's record is on disk before it starts. One that fails (as a replace does on Windows while the file is open)
+/// does not fail the ticket and loses nothing, and is tried again at the next redeem.
+#[test]
+fn a_compaction_that_fails_neither_fails_the_ticket_nor_forgets_one() {
+    let dir = tmp("compact-fails");
+    let path = dir.join("nonces");
+    let mut s = FileNonceStore::open(&path, 8, SKEW, 100).unwrap();
+    s.redeem(&n(1), 200, 100).unwrap();
+    s.redeem(&n(2), 5000, 100).unwrap();
+    let len = |p: &std::path::Path| std::fs::read(p).unwrap().len();
+    assert_eq!(len(&path), 4 + 2 * 24);
+    crate::nonce::refuse_replaces(1);
+    // n(1) has expired: this redeem prunes it and owes a compaction, which is refused. The ticket is let in all the same.
+    s.redeem(&n(3), 6000, 200 + SKEW).unwrap();
+    assert_eq!(s.len(), 2, "n(1) is gone from memory");
+    assert_eq!(len(&path), 4 + 3 * 24, "and still in the file, with the new one appended");
+    assert!(matches!(s.redeem(&n(3), 6000, 201 + SKEW), Err(NonceError::Replayed)), "the store goes on");
+    // The next redeem finds the compaction owed, and does it.
+    s.redeem(&n(4), 6000, 202 + SKEW).unwrap();
+    assert_eq!(len(&path), 4 + 3 * 24, "compacted: n(2), n(3), n(4)");
+    drop(s);
+    // Nothing was forgotten: a restart sees the three, and each is still used.
+    let mut s = FileNonceStore::open(&path, 8, SKEW, 300 + SKEW).unwrap();
+    assert_eq!(s.len(), 3);
+    for k in [2, 3, 4] {
+        assert!(matches!(s.redeem(&n(k), 6000, 300 + SKEW), Err(NonceError::Replayed)), "{k}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -6,7 +6,10 @@
 //! * Pruned: an entry is dropped once no ticket carrying it could still pass the time check (`expires + retain_skew <= now`),
 //!   and only inside `redeem`, with the time of a ticket that already passed that check (never at open, when the clock may be wrong).
 //! * Persistent: [`FileNonceStore`] appends 24-byte records (nonce, expires) and `fsync`s before returning. Compaction replaces the file
-//!   by rename without syncing the directory, so a power cut during compaction can lose the rename (the old, longer file survives). The file must be
+//!   by rename without syncing the directory, so a power cut during compaction can lose the rename (the old, longer file survives). The
+//!   store lets go of its own handle on the file before the rename (Windows will not replace a file that is open, whatever the sharing), and
+//!   opens it again after. Compaction only tidies: the ticket's record is on disk before it starts, so a compaction that fails does not fail
+//!   the ticket, and is tried again at the next redeem. The file must be
 //!   writable by SYSTEM only (it sits beside the host's other state under `%ProgramData%`).
 //! * Fail closed: any write error refuses the ticket; an unreadable or corrupt file is set aside and the store refuses
 //!   everything for `QUARANTINE_SECS`, the longest a ticket may live.
@@ -108,7 +111,10 @@ impl NonceStore for MemNonceStore {
 pub struct FileNonceStore {
     mem: MemNonceStore,
     path: PathBuf,
-    file: File,
+    /// Open for append; `None` while the file is being replaced, or when it could not be opened again (the next redeem tries).
+    file: Option<File>,
+    /// A compaction is owed: entries were pruned from memory and the file still holds them.
+    compact_due: bool,
 }
 
 fn write_all_records(f: &mut File, live: &BTreeMap<[u8; 16], i64>) -> io::Result<()> {
@@ -158,7 +164,8 @@ impl FileNonceStore {
         Ok(Self {
             mem,
             path: path.to_owned(),
-            file,
+            file: Some(file),
+            compact_due: false,
         })
     }
 
@@ -171,6 +178,11 @@ impl FileNonceStore {
             let mut f = File::create(&tmp)?;
             write_all_records(&mut f, &mem.live)?;
             drop(f);
+            #[cfg(test)]
+            if FAIL_REPLACES.with(|n| n.get()) > 0 {
+                FAIL_REPLACES.with(|n| n.set(n.get() - 1));
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "replace refused"));
+            }
             fs::rename(&tmp, path)?;
         }
         OpenOptions::new().append(true).open(path)
@@ -187,25 +199,60 @@ impl FileNonceStore {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Replacements to refuse, in tests.
+    static FAIL_REPLACES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests: the next `n` replacements of the file are refused.
+#[cfg(test)]
+pub(crate) fn refuse_replaces(n: u32) {
+    FAIL_REPLACES.with(|c| c.set(n));
+}
+
+impl FileNonceStore {
+    /// Rewrites the file with the live set, if owed. Housekeeping: the records it keeps are on disk already, so a failure is only owed again.
+    fn compact(&mut self) {
+        // Let go of the handle first: Windows will not rename over a file that is open. The file on disk is whole all the while, and the
+        // new one is complete and synced before it replaces the old.
+        self.file = None;
+        match Self::rewrite(&self.path, &self.mem, true) {
+            Ok(f) => {
+                self.file = Some(f);
+                self.compact_due = false;
+            }
+            Err(_) => {
+                self.compact_due = true;
+                self.file = OpenOptions::new().append(true).open(&self.path).ok();
+            }
+        }
+    }
+}
+
 impl NonceStore for FileNonceStore {
     fn redeem(&mut self, nonce: &[u8; 16], expires: i64, now: i64) -> Result<(), NonceError> {
         let pruned = self.mem.admit(nonce, expires, now)?;
+        self.compact_due |= pruned;
         let result = (|| -> io::Result<()> {
             // Append and sync the record first, so that a power cut during compaction (rename without a directory sync)
             // leaves the old, longer file WITH this nonce in it. Only then compact.
             let mut rec = [0u8; REC];
             rec[..16].copy_from_slice(nonce);
             rec[16..].copy_from_slice(&expires.to_be_bytes());
-            self.file.write_all(&rec)?;
-            self.file.sync_all()?;
-            if pruned {
-                self.file = Self::rewrite(&self.path, &self.mem, true)?;
+            if self.file.is_none() {
+                self.file = Some(OpenOptions::new().append(true).open(&self.path)?);
             }
-            Ok(())
+            let file = self.file.as_mut().expect("opened above");
+            file.write_all(&rec)?;
+            file.sync_all()
         })();
         if let Err(e) = result {
             self.mem.live.remove(nonce);
             return Err(NonceError::Io(e));
+        }
+        if self.compact_due {
+            self.compact();
         }
         Ok(())
     }

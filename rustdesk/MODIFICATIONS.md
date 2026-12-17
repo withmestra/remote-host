@@ -63,6 +63,9 @@ change set is the difference from it.
   line each with the process id and creation time, written whole and removed when the banner ends, so that the standby can tell them from
   any other window of the same name; the look thread checks before every look that it is on the user's desktop, and is replaced if it cannot
   be (`mestra-host/src/pids.rs`, `src/mestra/child_win.rs`, `src/mestra/notice_win.rs`).
+- The nonce record lets go of its own handle on the file before it replaces it when it compacts (Windows will not rename over an open file); a
+  compaction that fails no longer fails the ticket and is tried again; the host's public key file is written with a few retries
+  (`mestra-ticket/src/nonce.rs`, `mestra-host/src/hostkey.rs`).
 - A touch pinch from a viewer is refused: it pressed Ctrl with no record of it (`src/server/input_service.rs`).
 - The installer no longer fails when one of the host's processes ends by itself just before it stops it (`deploy/install-lib.ps1`, `deploy/install-mestra-remote.ps1`); it stops the process it looked up, and only if it is the host's program.
 - **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side
