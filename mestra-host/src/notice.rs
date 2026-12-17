@@ -315,11 +315,10 @@ pub const SHARE_SPAN: Duration = Duration::from_secs(9);
 /// See [`SHARE_SPAN`]. About 40 looks fit in 10 s at the mean interval of [`look_interval`].
 pub const SHARE_FROM: usize = 20;
 
-/// The session ends when this share of the looks in the window found the banner hidden: one third. A look is at a random time ([`look_interval`]),
-/// so the share of looks that find it hidden is the share of the time it is hidden, and no cover hides it for more than a third of the time for
-/// long. It is not a quarter, because a Player that puts another window above the notice about every second (one look in four) must not end a
-/// session.
-pub const SHARE_OF: (usize, usize) = (1, 3);
+/// The session ends when this share of the looks in the window found the banner hidden: a quarter. A look is at a random time ([`look_interval`]),
+/// so the share of looks that find it hidden is the share of the time it is hidden, and no cover hides it for more than about a fifth of the
+/// time for long. A Player that puts another window above the notice must do so rarely (at most once every 10 s: about one look in 40).
+pub const SHARE_OF: (usize, usize) = (1, 4);
 
 /// How long to wait before the next look, for a random number from the operating system: 100 to 400 ms, 250 on average. Looks at fixed times can be
 /// learned by whoever covers the notice, who then uncovers it just for each look.
@@ -337,11 +336,11 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// A shown look repays half the time (a cover that is up for a third of the looks or more is never repaid), and a third of the looks in 10 s
-    /// that found it hidden ends the session, however they are spread.
-    pub const NOW: Rules = Rules { repay_divisor: 2, share: true };
+    /// A shown look repays a quarter of the time (a cover that is up for a fifth of the looks or more is never repaid), and a quarter of the looks in
+    /// 10 s that found it hidden ends the session, however they are spread.
+    pub const NOW: Rules = Rules { repay_divisor: 4, share: true };
     /// The same without the share, for tests of what the 2 s rule alone says.
-    pub const NO_SHARE: Rules = Rules { repay_divisor: 2, share: false };
+    pub const NO_SHARE: Rules = Rules { repay_divisor: 4, share: false };
     /// As it was at f4553d66: repaid one for one, and no count of the share.
     pub const F4553D66: Rules = Rules { repay_divisor: 1, share: false };
 }
@@ -1313,10 +1312,10 @@ mod tests {
     }
 
     /// Every run of looks up to six long, repeated. The session never ends later than at f4553d66 (where a look on the secure desktop counted
-    /// as seen, and a shown look repaid time one for one), and it ends for every one where a third or more of the looks that count (those not
+    /// as seen, and a shown look repaid time one for one), and it ends for every one where a quarter or more of the looks that count (those not
     /// on the secure desktop) found the notice hidden, which f4553d66 did not for a cover that went away before each look.
     #[test]
-    fn no_mix_of_looks_keeps_a_covered_notice_up_longer_than_before_and_a_third_hidden_always_ends() {
+    fn no_mix_of_looks_keeps_a_covered_notice_up_longer_than_before_and_a_quarter_hidden_always_ends() {
         use Look::{Hidden, Passing, Shown, Silent};
         let before = |l: Look| if l == Passing { Shown } else { l };
         let kinds = [Shown, Hidden, Passing, Silent];
@@ -1329,7 +1328,7 @@ mod tests {
                 assert!(old.map_or(true, |o| now.is_some_and(|n| n <= o)), "{pattern:?}: now {now:?}, before {old:?}");
                 let counted = pattern.iter().filter(|l| **l != Passing).count();
                 let hidden = pattern.iter().filter(|l| **l == Hidden).count();
-                if counted > 0 && hidden * 3 >= counted {
+                if counted > 0 && hidden * 4 >= counted {
                     assert!(now.is_some(), "{pattern:?}: {hidden} of {counted} hidden, and it never ends");
                 }
                 newly += usize::from(now.is_some() && old.is_none());
@@ -1362,13 +1361,32 @@ mod tests {
         assert_eq!(ends_at(Rules::NOW, now_and_then), None, "one look in ten");
     }
 
-    /// The Player puts another window above the notice about every second (Mappedin in front), which one look in four finds: honest, and not ended.
+    /// The Player raises another window above the notice at most once every 10 s (one look in about 40): honest, and never ends a session.
     #[test]
-    fn a_window_raised_above_the_notice_every_fourth_look_does_not_end_a_session() {
+    fn a_window_raised_above_the_notice_once_in_ten_seconds_never_ends_a_session() {
         use Look::{Hidden, Shown};
-        for phase in 0..4 {
-            let looks = (0..1200).map(|i| if i % 4 == phase { Hidden } else { Shown });
+        for phase in 0..40 {
+            let looks = (0..4000).map(|i| if i % 40 == phase { Hidden } else { Shown });
             assert_eq!(ends_at(Rules::NOW, looks), None, "phase {phase}");
+        }
+    }
+
+    /// A window above the notice every fourth look (a raise about every second) ends it, and so does every cover that is up for a quarter of the
+    /// looks or more, within 41 looks (10 s: the window has to fill first); one up for a fifth never does. Looks 250 ms apart.
+    #[test]
+    fn a_window_above_the_notice_every_fourth_look_ends_a_session_and_every_fifth_does_not() {
+        use Look::{Hidden, Shown};
+        let every = |n: usize, phase: usize| ends_at(Rules::NOW, (0..4000).map(move |i| if i % n == phase { Hidden } else { Shown }));
+        for phase in 0..4 {
+            let end = every(4, phase).expect("one in four ends");
+            assert!(end <= 41, "one in four, phase {phase}: ended at look {end} (a look is 250 ms)");
+        }
+        for phase in 0..3 {
+            let end = every(3, phase).expect("one in three ends");
+            assert!(end <= 41, "one in three, phase {phase}: look {end}");
+        }
+        for phase in 0..5 {
+            assert_eq!(every(5, phase), None, "one in five, phase {phase}");
         }
     }
 

@@ -55,8 +55,8 @@ change set is the difference from it.
   buttons left by a crash when it starts (the eight modifiers whether or not Windows says they are down); a connection can hold only 64
   inputs, and a press past that is refused (`mestra-host/src/held.rs`, `src/server/input_service.rs`).
 - A cover that goes away just before each look no longer keeps the notice hidden: the looks are at random times (100 to 400 ms apart, from the
-  operating system's random source); a look that finds the notice shown (or its window frozen) repays half the unseen time; and the session
-  also ends when a third or more of the looks in 10 s found it hidden, judged only over a full window (at least 20 looks spanning 9 s; those on
+  operating system's random source); a look that finds the notice shown (or its window frozen) repays a quarter of the unseen time; and the session
+  also ends when a quarter or more of the looks in 10 s found it hidden, judged only over a full window (at least 20 looks spanning 9 s; those on
   the secure desktop are not counted). A look that finds it shown again within 300 ms of a hidden one is counted in the log
   (`mestra-host/src/notice.rs`, `src/mestra/mod.rs`, `src/mestra/notice_win.rs`).
 - A touch pinch from a viewer is refused: it pressed Ctrl with no record of it (`src/server/input_service.rs`).
