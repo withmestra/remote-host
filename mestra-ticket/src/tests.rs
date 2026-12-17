@@ -600,3 +600,32 @@ fn a_compaction_that_fails_neither_fails_the_ticket_nor_forgets_one() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// If the file can't be opened again after a compaction, the next ticket is refused (its record could not be written), and nothing is let in
+/// without one; once the file can be opened, the store goes on.
+#[test]
+fn a_store_that_cannot_open_its_file_again_refuses_the_next_ticket_and_recovers() {
+    let dir = tmp("reopen-fails");
+    let path = dir.join("nonces");
+    let mut s = FileNonceStore::open(&path, 8, SKEW, 100).unwrap();
+    s.redeem(&n(1), 200, 100).unwrap();
+    s.redeem(&n(2), 5000, 100).unwrap();
+    // The compaction's own reopen fails, and so does the fallback: the store has no file open.
+    crate::nonce::refuse_opens(2);
+    s.redeem(&n(3), 6000, 200 + SKEW).unwrap(); // its record was written before the compaction, so it is let in
+    // The next redeem can't open the file to append: refused, and not recorded anywhere.
+    crate::nonce::refuse_opens(1);
+    assert!(matches!(s.redeem(&n(4), 6000, 201 + SKEW), Err(NonceError::Io(_))));
+    assert_eq!(s.len(), 2, "n(4) is not remembered in memory");
+    drop(s);
+    let s = FileNonceStore::open(&path, 8, SKEW, 300 + SKEW).unwrap();
+    assert_eq!(s.len(), 2, "nor on disk: n(2) and n(3) only");
+    drop(s);
+    // The same again, and then the store goes on once it can open the file: the ticket that was refused can be used, once.
+    let mut s = FileNonceStore::open(&path, 8, SKEW, 400 + SKEW).unwrap();
+    crate::nonce::refuse_opens(1);
+    s.redeem(&n(6), 7000, 5200 + SKEW).unwrap(); // prunes n(2), compacts; its reopen is refused, the fallback works
+    s.redeem(&n(4), 6000, 5201 + SKEW).unwrap();
+    assert!(matches!(s.redeem(&n(4), 6000, 5202 + SKEW), Err(NonceError::Replayed)));
+    let _ = std::fs::remove_dir_all(dir);
+}

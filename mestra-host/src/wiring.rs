@@ -263,4 +263,6 @@ fn the_nonce_store_lets_go_of_its_file_before_it_replaces_it() {
     assert!(has(&f, "self.compact_due = true;"), "a compaction that fails is owed again, and does not fail the ticket");
     let r = body(n, "fn redeem(&mut self, nonce: &[u8; 16], expires: i64, now: i64) -> Result<(), NonceError> {\n        let pruned = self.mem.admit(nonce, expires, now)?;\n        self.compact_due");
     assert!(r.find("file.sync_all()").unwrap() < r.find("self.compact()").unwrap(), "the record is on disk before the file is compacted");
+    assert!(r.find("return Err(NonceError::Io(e));").expect("a failed append returns") < r.find("self.compact()").unwrap(), "and a failed append refuses the ticket before any compaction");
+    assert!(has(&r, "self.mem.live.remove(nonce);"), "and forgets it in memory");
 }

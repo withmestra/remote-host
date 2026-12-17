@@ -117,6 +117,16 @@ pub struct FileNonceStore {
     compact_due: bool,
 }
 
+/// Opens the record for append. In tests, the next opens can be refused.
+fn open_append(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    if FAIL_OPENS.with(|n| n.get()) > 0 {
+        FAIL_OPENS.with(|n| n.set(n.get() - 1));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "open refused"));
+    }
+    OpenOptions::new().append(true).open(path)
+}
+
 fn write_all_records(f: &mut File, live: &BTreeMap<[u8; 16], i64>) -> io::Result<()> {
     f.write_all(MAGIC)?;
     for (n, e) in live {
@@ -185,7 +195,7 @@ impl FileNonceStore {
             }
             fs::rename(&tmp, path)?;
         }
-        OpenOptions::new().append(true).open(path)
+        open_append(path)
     }
 
     pub fn len(&self) -> usize {
@@ -201,14 +211,21 @@ impl FileNonceStore {
 
 #[cfg(test)]
 thread_local! {
-    /// Replacements to refuse, in tests.
+    /// Replacements, and opens for append, to refuse, in tests.
     static FAIL_REPLACES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAIL_OPENS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// For tests: the next `n` replacements of the file are refused.
 #[cfg(test)]
 pub(crate) fn refuse_replaces(n: u32) {
     FAIL_REPLACES.with(|c| c.set(n));
+}
+
+/// For tests: the next `n` opens of the record for append are refused.
+#[cfg(test)]
+pub(crate) fn refuse_opens(n: u32) {
+    FAIL_OPENS.with(|c| c.set(n));
 }
 
 impl FileNonceStore {
@@ -224,7 +241,7 @@ impl FileNonceStore {
             }
             Err(_) => {
                 self.compact_due = true;
-                self.file = OpenOptions::new().append(true).open(&self.path).ok();
+                self.file = open_append(&self.path).ok();
             }
         }
     }
@@ -241,7 +258,7 @@ impl NonceStore for FileNonceStore {
             rec[..16].copy_from_slice(nonce);
             rec[16..].copy_from_slice(&expires.to_be_bytes());
             if self.file.is_none() {
-                self.file = Some(OpenOptions::new().append(true).open(&self.path)?);
+                self.file = Some(open_append(&self.path)?);
             }
             let file = self.file.as_mut().expect("opened above");
             file.write_all(&rec)?;
