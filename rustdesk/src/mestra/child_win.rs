@@ -20,6 +20,30 @@ use windows::Win32::System::Threading::*;
 /// Room in a pipe for many of the longest texts, so that writing to a process that has stopped reading doesn't wait.
 const PIPE_SIZE: u32 = 64 * 1024;
 
+/// The banners this host has started, kept in `notice-pids` in the state folder for the standby ([`mestra_host::pids`]).
+static BANNERS: Mutex<Option<mestra_host::pids::Banners>> = Mutex::new(None);
+
+/// Changes the list and writes it whole, under the lock, so that two writers do not cross.
+fn publish(change: impl FnOnce(&mut mestra_host::pids::Banners)) {
+    let mut list = BANNERS.lock().unwrap();
+    let banners = list.get_or_insert_with(Default::default);
+    change(banners);
+    let dir = super::state_dir();
+    if let Err(e) = mestra_host::pids::write_atomic(&dir, mestra_host::pids::FILE, &banners.render()) {
+        log::warn!("mestra notice: the list of banners could not be written: {e}");
+    }
+}
+
+/// When the process was created, as a FILETIME in one number: with its id it says which process it is, whoever has the id later.
+fn created(process: HANDLE) -> u64 {
+    let (mut made, mut a, mut b, mut c) = (Default::default(), Default::default(), Default::default(), Default::default());
+    // SAFETY: the handle is open and the four are ours.
+    unsafe {
+        let _ = GetProcessTimes(process, &mut made, &mut a, &mut b, &mut c);
+    }
+    (u64::from(made.dwHighDateTime) << 32) | u64::from(made.dwLowDateTime)
+}
+
 /// Ended by its own handle when dropped.
 pub struct Child {
     process: OwnedHandle,
@@ -33,6 +57,8 @@ fn raw(h: &impl AsRawHandle) -> HANDLE {
 
 impl Drop for Child {
     fn drop(&mut self) {
+        let pid = self.id();
+        publish(|b| b.remove(pid));
         // SAFETY: the handle is ours and open until after this call.
         if let Err(e) = unsafe { TerminateProcess(raw(&self.process), 0) } {
             if !self.has_exited() {
@@ -167,12 +193,15 @@ pub fn start(arg: &str) -> ResultType<Child> {
         if ResumeThread(raw(&thread)) == u32::MAX {
             bail!("not resumed: {}", std::io::Error::last_os_error());
         }
+        let (pid, made) = (child.id(), created(raw(&child.process)));
+        publish(|b| b.add(pid, made));
         Ok(child)
     }
 }
 
 /// Ends what an earlier host left running with this argument. A host in a job of its own leaves nothing; this is for one from before that.
 pub fn clear_old(arg: &str) {
+    publish(|b| b.clear()); // what an earlier host listed is not a banner of this one
     let Ok(me) = std::env::current_exe() else {
         return;
     };

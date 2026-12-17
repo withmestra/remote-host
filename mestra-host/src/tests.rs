@@ -955,3 +955,29 @@ fn a_look_is_on_the_secure_desktop_at_either_end_or_just_after_one_that_was() {
     assert_eq!(s.judge(false, false, last + SECURE_GRACE / 2), Desktop::Lingering);
     assert_eq!(s.judge(false, false, last + SECURE_GRACE), Desktop::Own, "later, a hidden banner is hidden");
 }
+
+#[test]
+fn the_banner_list_is_one_line_for_each_with_its_creation_time_and_is_written_whole() {
+    use crate::pids::{write_atomic, Banners, FILE};
+    let mut b = Banners::default();
+    assert_eq!(b.render(), "", "no banner: an empty file");
+    b.add(4100, 133_800_000_000_000_001);
+    b.add(88, 5);
+    assert_eq!(b.render(), "88 5\n4100 133800000000000001\n", "ascending by process id");
+    b.add(88, 6); // the id is another process's now
+    assert!(b.contains(88, 6) && !b.contains(88, 5) && b.contains(4100, 133_800_000_000_000_001));
+    assert_eq!(Banners::parse(&b.render()), b);
+    assert_eq!(Banners::parse("1 2\nnonsense\n3\n4 x\n5 6 7\n-1 2\n9 10\n").render(), "1 2\n9 10\n", "what does not read is left out");
+    b.remove(88);
+    assert_eq!(b.render(), "4100 133800000000000001\n");
+    b.clear();
+    assert_eq!(b.render(), "");
+    // Written to a temporary file and renamed over the list: nothing of the temporary one is left, and an earlier list is replaced whole.
+    let dir = std::env::temp_dir().join(format!("mestra-pids-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    write_atomic(&dir, FILE, "1 2\n3 4\n").unwrap();
+    write_atomic(&dir, FILE, "5 6\n").unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "5 6\n");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

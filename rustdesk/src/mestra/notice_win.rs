@@ -127,40 +127,88 @@ impl BannerLauncher for WinLauncher {
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
+/// Whether this thread is on the desktop named `Default`, the user's.
+fn on_default_desktop() -> bool {
+    // SAFETY: the buffer and its length are ours; the thread's desktop is not ours to close.
+    unsafe {
+        let Ok(d) = GetThreadDesktop(GetCurrentThreadId()) else {
+            return false;
+        };
+        let mut name = [0u16; 64];
+        let size = std::mem::size_of_val(&name) as u32;
+        if GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(name.as_mut_ptr() as *mut _), size, None).is_err() {
+            return false;
+        }
+        let len = name.iter().position(|c| *c == 0).unwrap_or(0);
+        String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Default")
+    }
+}
+
+/// Puts this thread on the user's desktop, if it is not there. False when it can't be.
+fn to_default_desktop() -> bool {
+    if on_default_desktop() {
+        return true;
+    }
+    // SAFETY: a thread with no window can change desktop; the one it changes to is kept open for as long as the thread lives (a thread-local).
+    unsafe {
+        thread_local! { static HELD: std::cell::Cell<Option<HDESK>> = const { std::cell::Cell::new(None) }; }
+        let desk = match OpenDesktopW(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS.0 | DESKTOP_ENUMERATE.0 | DESKTOP_WRITEOBJECTS.0) {
+            Ok(d) => d,
+            Err(e) => {
+                hbb_common::log::warn!("mestra notice: the user's desktop can't be opened: {e}");
+                return false;
+            }
+        };
+        if let Err(e) = SetThreadDesktop(desk) {
+            hbb_common::log::warn!("mestra notice: the user's desktop: {e}");
+            let _ = CloseDesktop(desk);
+            return false;
+        }
+        if let Some(old) = HELD.with(|h| h.replace(Some(desk))) {
+            let _ = CloseDesktop(old);
+        }
+    }
+    on_default_desktop()
+}
+
 /// The one thread that looks at the desktop, for the life of the process, on the user's desktop. A thread for every look could be seen from outside
 /// (a process's threads are listed), and whoever covers the notice could lift the cover as a look begins; with this one the host's threads do not
-/// change when it looks.
+/// change when it looks. It checks before every job that it is on the user's desktop, and puts itself there if not. If it can't, it does the job
+/// (which finds no window and says so, and the session is refused or ended: safe) and then ends, so that the next look makes a new thread.
 fn look_thread() -> std::sync::mpsc::Sender<Job> {
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     std::thread::Builder::new()
-        .name("mestra-look".into())
+        .name(LOOK_THREAD.into())
         .spawn(move || {
-            // SAFETY: a new thread has no window, so it can change desktop, and it keeps the desktop it changes to for as long as it lives.
-            unsafe {
-                let desk = OpenDesktopW(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS.0 | DESKTOP_ENUMERATE.0 | DESKTOP_WRITEOBJECTS.0).ok();
-                if let Some(d) = desk {
-                    if let Err(e) = SetThreadDesktop(d) {
-                        hbb_common::log::warn!("mestra notice: the user's desktop: {e}");
-                    }
-                }
-            }
             while let Ok(job) = rx.recv() {
+                let there = to_default_desktop();
                 job();
+                if !there {
+                    return; // the receiver is dropped: the next send fails, and a new thread is made
+                }
             }
         })
         .expect("the look thread");
     tx
 }
 
+const LOOK_THREAD: &str = "mestra-look";
+
 /// Runs `f` on the look thread ([`look_thread`]), on the user's desktop, where the banner is: a thread finds and reaches only the windows of
-/// its own desktop. Waits for it, so `f` may borrow.
-fn on_desktop<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+/// its own desktop. Waits for it, so `f` may borrow. One thread serves every banner, so one look that hangs (a display driver that is resetting)
+/// holds up the others, and the launch of a banner for a new session, which is then refused: safe. A job must not call this.
+///
+/// `f` is `Copy`, so it has nothing to drop (a closure of shared references only), and `T` is `'static`: with those, what the job borrows can't be
+/// used by the look thread after this function returns, whichever way the job ends (run, or dropped unrun with the thread).
+fn on_desktop<T: Send + 'static, F: FnOnce() -> T + Send + Copy>(f: F) -> T {
+    debug_assert!(std::thread::current().name() != Some(LOOK_THREAD), "a look at the desktop asked for another");
     static THREAD: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
     let (done, result) = std::sync::mpsc::sync_channel(1);
     let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
         let _ = done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
     });
-    // SAFETY: this function does not return until the job has run and sent its result, or has been dropped unrun, so what it borrows outlives it.
+    // SAFETY: this function does not return until the job has run and sent its result, or has been dropped unrun; `F: Copy` and `T: 'static`
+    // leave nothing for the look thread to do with what the job borrows after that.
     let mut job: Job = unsafe { std::mem::transmute(job) };
     loop {
         let mut thread = THREAD.lock().unwrap();

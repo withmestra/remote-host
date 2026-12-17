@@ -6,6 +6,7 @@
 //! * [`notice`]: the "being viewed" hook. No window lives here.
 //! * [`hostkey`]: the public key file the Player reads after an install.
 //! * [`held`]: the keys and mouse buttons a session has down, let go of when it ends.
+//! * [`pids`]: the banner processes the host started, for the standby to tell from any other.
 //! * [`sessions`]: the open sessions and why each was ended.
 //! * [`watch`]: sessions end when the Player has gone quiet.
 #![forbid(unsafe_code)]
@@ -18,6 +19,7 @@ pub mod login;
 pub mod notice;
 pub mod commit;
 pub mod pacing;
+pub mod pids;
 pub mod sessions;
 pub mod state;
 pub mod uuid;

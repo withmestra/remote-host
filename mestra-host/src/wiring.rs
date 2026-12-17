@@ -90,9 +90,10 @@ fn a_look_reads_the_pixels_first_and_is_made_on_one_thread_that_lives_on() {
     }
     let see = body(NOTICE_WIN, "fn see(b: &Child) -> Seen");
     assert!(see.find("painted(at)").unwrap() < see.find("is_secure()").unwrap(), "and the secure desktop is asked after them");
-    let on = body(NOTICE_WIN, "fn on_desktop<T: Send>(");
+    assert!(has(NOTICE_WIN, "fn on_desktop<T: Send + 'static, F: FnOnce() -> T + Send + Copy>(f: F) -> T"), "the bounds that make the borrow sound");
+    let on = body(NOTICE_WIN, "fn on_desktop<T: Send + 'static, F: FnOnce() -> T + Send + Copy>(");
     assert!(!has(&on, "thread::scope") && !has(&on, "thread::spawn") && has(&on, "look_thread"), "no thread for each look");
-    assert!(has(NOTICE_WIN, "fn look_thread()") && has(NOTICE_WIN, ".name(\"mestra-look\".into())"));
+    assert!(has(NOTICE_WIN, "fn look_thread()") && has(NOTICE_WIN, ".name(LOOK_THREAD.into())") && has(NOTICE_WIN, "const LOOK_THREAD: &str = \"mestra-look\";"));
 }
 
 const INPUT: &str = include_str!("../../rustdesk/src/server/input_service.rs");
@@ -112,20 +113,38 @@ fn body(src: &str, signature: &str) -> String {
     let at = code.find(signature).unwrap_or_else(|| panic!("{signature} is gone"));
     let rest = &code[at..];
     let open = rest.find('{').expect("a body");
-    let (mut depth, mut in_string, mut prev) = (0i32, false, ' ');
-    for (i, ch) in rest[open..].char_indices() {
-        match ch {
-            '"' if prev != '\\' => in_string = !in_string,
-            '{' if !in_string => depth += 1,
-            '}' if !in_string => {
-                depth -= 1;
-                if depth == 0 {
-                    return rest[..open + i + 1].to_owned();
-                }
+    let chars: Vec<char> = rest[open..].chars().collect();
+    let (mut depth, mut in_string, mut i) = (0i32, false, 0usize);
+    let mut end_byte = open;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            if ch == '\\' {
+                end_byte += ch.len_utf8();
+                i += 1;
+                end_byte += chars.get(i).map_or(0, |c| c.len_utf8());
+                i += 1;
+                continue;
             }
-            _ => {}
+            in_string = ch != '"';
+        } else if ch == '\'' && (chars.get(i + 2) == Some(&'\'') || (chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\''))) {
+            // A character such as '"' or '{': three characters, or four with an escape.
+            let n = if chars[i + 1] == '\\' { 4 } else { 3 };
+            end_byte += chars[i..i + n].iter().map(|c| c.len_utf8()).sum::<usize>();
+            i += n;
+            continue;
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return rest[..end_byte + 1].to_owned();
+            }
         }
-        prev = if prev == '\\' && ch == '\\' { ' ' } else { ch };
+        end_byte += ch.len_utf8();
+        i += 1;
     }
     panic!("{signature} has no end")
 }
@@ -207,4 +226,23 @@ fn the_looks_are_at_random_times_from_the_operating_system() {
     let m = include_str!("../../rustdesk/src/mestra/mod.rs");
     assert!(has(m, "mestra_host::notice::look_interval(random)") && has(m, "hbb_common::rand::rngs::OsRng.next_u32()"));
     assert!(!has(&body(m, "pub fn watch_sessions()"), "from_millis(250)"), "no fixed interval between looks");
+}
+
+#[test]
+fn the_look_thread_is_on_the_users_desktop_before_every_job_and_is_replaced_if_it_cannot_be() {
+    let f = body(NOTICE_WIN, "fn look_thread()");
+    let (check, job) = (f.find("to_default_desktop()").expect("the check"), f.find("job();").expect("the job"));
+    assert!(check < job, "the desktop is checked first");
+    assert!(has(&f, "if !there {") && has(&f, "return;"), "a thread that is not on the desktop ends after the job, and the next look makes a new one");
+    let t = body(NOTICE_WIN, "fn to_default_desktop()");
+    assert!(has(&t, "on_default_desktop()") && has(&t, "SetThreadDesktop(desk)") && has(&t, "OpenDesktopW("));
+}
+
+#[test]
+fn the_banners_this_host_starts_are_listed_for_the_standby_and_taken_off_when_they_end() {
+    let c = include_str!("../../rustdesk/src/mestra/child_win.rs");
+    assert!(has(&body(c, "pub fn start(arg: &str)"), "publish(|b| b.add(pid, made));"), "listed once it is running");
+    assert!(has(&body(c, "fn drop(&mut self)"), "publish(|b| b.remove(pid));"), "and off the list when it ends");
+    assert!(has(&body(c, "pub fn clear_old(arg: &str)"), "publish(|b| b.clear());"), "an earlier host's list is cleared at the start");
+    assert!(has(&body(c, "fn publish("), "mestra_host::pids::write_atomic(&dir, mestra_host::pids::FILE"), "written whole");
 }

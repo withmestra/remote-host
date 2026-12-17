@@ -59,6 +59,10 @@ change set is the difference from it.
   also ends when a quarter or more of the looks in 10 s found it hidden, judged only over a full window (at least 20 looks spanning 9 s; those on
   the secure desktop are not counted). A look that finds it shown again within 300 ms of a hidden one is counted in the log
   (`mestra-host/src/notice.rs`, `src/mestra/mod.rs`, `src/mestra/notice_win.rs`).
+- The banner processes the host starts are listed in `notice-pids` in its state folder (SYSTEM and Administrators only, set by the installer), one
+  line each with the process id and creation time, written whole and removed when the banner ends, so that the standby can tell them from
+  any other window of the same name; the look thread checks before every look that it is on the user's desktop, and is replaced if it cannot
+  be (`mestra-host/src/pids.rs`, `src/mestra/child_win.rs`, `src/mestra/notice_win.rs`).
 - A touch pinch from a viewer is refused: it pressed Ctrl with no record of it (`src/server/input_service.rs`).
 - The installer no longer fails when one of the host's processes ends by itself just before it stops it (`deploy/install-lib.ps1`, `deploy/install-mestra-remote.ps1`); it stops the process it looked up, and only if it is the host's program.
 - **Still in the tree, not used by the installed service.** RustDesk's own windows and tray (`src/ui*`, `src/tray.rs`), its controller side
