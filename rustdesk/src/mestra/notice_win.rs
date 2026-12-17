@@ -115,6 +115,11 @@ impl BannerLauncher for WinLauncher {
         banner.write(notice::OVER);
     }
 
+    fn flicker(&self, times: u32) {
+        // A cover that goes away just before each look: the count keeps rising.
+        hbb_common::throttled_log!(Duration::from_secs(5), warn, "mestra notice: shown again within 300 ms of a hidden look, {times} times");
+    }
+
     fn missed(&self, m: Missed) {
         hbb_common::log::warn!("mestra notice: {}", told(m));
     }

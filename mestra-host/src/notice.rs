@@ -4,7 +4,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -297,6 +297,36 @@ pub trait BannerLauncher: Send + Sync {
     fn over(&self, banner: &Self::Banner);
     /// For the log: a banner has been hidden or gone. Said once it is neither any more or its session has ended, and at most once a second for a session that goes on.
     fn missed(&self, _: Missed) {}
+    /// For the log: the banner was seen again within [`FLICKER`] of a look that did not see it, `times` times in all for this banner. A cover that
+    /// goes away just before each look shows up as a count that keeps rising.
+    fn flicker(&self, _times: u32) {}
+}
+
+/// A look that finds the banner shown within this long of one that found it hidden is a flicker, and is counted.
+pub const FLICKER: Duration = Duration::from_millis(300);
+
+/// How far back the looks are counted for the share that found it hidden.
+pub const SHARE_WINDOW: Duration = Duration::from_secs(10);
+
+/// The fewest looks in [`SHARE_WINDOW`] before their share is judged: six seconds of them, so that one brief cover (a toast, a menu) at the start
+/// of a session is not a pattern.
+pub const SHARE_FROM: usize = 24;
+
+/// The rules for how unseen time is told and repaid. Those of f4553d66 are kept for the tests to compare against.
+#[derive(Clone, Copy, Debug)]
+pub struct Rules {
+    /// A look that finds the banner shown repays the time since the last look divided by this. 1: all of it.
+    repay_divisor: u32,
+    /// The session also ends when a quarter or more of the looks in [`SHARE_WINDOW`] found it hidden.
+    share: bool,
+}
+
+impl Rules {
+    /// A shown look repays a quarter of the time (a cover that is up for a fifth of the looks or more is never repaid), and a quarter of the looks
+    /// in 10 s that found it hidden ends the session, however they are spread.
+    pub const NOW: Rules = Rules { repay_divisor: 4, share: true };
+    /// As it was at f4553d66: repaid one for one, and no count of the share.
+    pub const F4553D66: Rules = Rules { repay_divisor: 1, share: false };
 }
 
 /// How a banner was hidden, or gone, since this was last said.
@@ -518,6 +548,11 @@ struct Up<B> {
     hidden: u32,
     missed: Missed,
     said: Option<Instant>,
+    /// The recent looks, with whether each found it hidden (not those on the secure desktop), for [`Rules::share`].
+    looks: VecDeque<(Instant, bool)>,
+    /// When a look last found it hidden, and how often a look found it shown again within [`FLICKER`] of that.
+    last_hidden: Option<Instant>,
+    flickers: u32,
 }
 
 impl<B> Up<B> {
@@ -540,6 +575,40 @@ impl<B> Up<B> {
             hidden: 0,
             missed: Missed::default(),
             said: None,
+            looks: VecDeque::new(),
+            last_hidden: None,
+            flickers: 0,
+        }
+    }
+
+    /// Takes in a look for the share of them that found it hidden: true when a quarter or more of the looks in the last [`SHARE_WINDOW`]
+    /// did, with at least [`SHARE_FROM`] of them. A look on the secure desktop is no look.
+    fn share(&mut self, look: Look, now: Instant) -> bool {
+        let hidden = match look {
+            Look::Passing => return false,
+            Look::Hidden | Look::Gone => true,
+            Look::Shown | Look::Silent => false,
+        };
+        self.looks.push_back((now, hidden));
+        while self.looks.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > SHARE_WINDOW) {
+            self.looks.pop_front();
+        }
+        let n = self.looks.iter().filter(|(_, h)| *h).count();
+        self.looks.len() >= SHARE_FROM && n * 4 >= self.looks.len()
+    }
+
+    /// A look found it shown: whether that is within [`FLICKER`] of one that found it hidden.
+    fn flickered(&mut self, look: Look, now: Instant) -> bool {
+        match look {
+            Look::Hidden | Look::Gone => {
+                self.last_hidden = Some(now);
+                false
+            }
+            Look::Shown if self.last_hidden.take().is_some_and(|t| now.saturating_duration_since(t) <= FLICKER) => {
+                self.flickers += 1;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -563,12 +632,12 @@ impl<B> Up<B> {
     }
 
     /// Takes in what is seen of it now, and says for how long it has been so.
-    fn saw(&mut self, look: Look, now: Instant) -> Duration {
+    fn saw(&mut self, look: Look, now: Instant, rules: Rules) -> Duration {
         let (at, was) = std::mem::replace(&mut self.looked, (now, look));
         let since = now.saturating_duration_since(at);
         match was {
             Look::Shown => {
-                self.unseen = self.unseen.saturating_sub(since);
+                self.unseen = self.unseen.saturating_sub(since / rules.repay_divisor);
                 self.silent = self.silent.saturating_sub(since);
             }
             Look::Silent => self.silent += since,
@@ -620,13 +689,20 @@ struct Shown<B> {
 /// One banner for each session.
 pub struct BannerSink<L: BannerLauncher> {
     launcher: L,
+    rules: Rules,
     shown: Mutex<Shown<L::Banner>>,
 }
 
 impl<L: BannerLauncher> BannerSink<L> {
     pub fn new(launcher: L) -> Self {
+        Self::with_rules(launcher, Rules::NOW)
+    }
+
+    /// For the tests that compare with the rules of f4553d66.
+    pub fn with_rules(launcher: L, rules: Rules) -> Self {
         Self {
             launcher,
+            rules,
             shown: Mutex::new(Shown {
                 up: HashMap::new(),
                 early: HashMap::new(),
@@ -710,13 +786,18 @@ impl<L: BannerLauncher> NoticeSink for BannerSink<L> {
                 c.pressed.push((*id, !std::mem::replace(&mut u.ending, true)));
             }
             let look = self.launcher.look(&u.banner);
-            let same = u.saw(look, now);
+            let same = u.saw(look, now, self.rules);
             if let Some(m) = u.missed(look, now) {
                 self.launcher.missed(m);
             }
             let moves = u.moves(look, same, now, |b| self.launcher.foot_clear(b));
             if let Some(top) = moves {
                 self.launcher.place(&u.banner, top);
+            }
+            let flicker = u.flickered(look, now);
+            let spread = u.share(look, now) && self.rules.share;
+            if flicker {
+                self.launcher.flicker(u.flickers);
             }
             if look == Look::Shown {
                 u.moved = false;
@@ -728,7 +809,7 @@ impl<L: BannerLauncher> NoticeSink for BannerSink<L> {
             // One that is sent to the other edge for the first time is looked at there too, however late this look came.
             let first = moves.is_some() && !u.moved;
             u.moved |= moves.is_some();
-            let unseen = u.unseen >= BACK_WITHIN && !first;
+            let unseen = (u.unseen >= BACK_WITHIN || spread) && !first;
             if unseen || u.silent >= ANSWERS_WITHIN {
                 c.end.push((*id, !std::mem::replace(&mut u.ending, true)));
             } else if look == Look::Hidden {
@@ -871,6 +952,8 @@ mod tests {
         pressed: Arc<Mutex<Vec<u32>>>,
         over: Arc<Mutex<Vec<u32>>>,
         missed: Arc<Mutex<Vec<(u32, u32, bool)>>>,
+        /// The last count of flickers said.
+        flickers: Arc<Mutex<u32>>,
     }
     struct FakeBanner(Fake, u32);
     impl Drop for FakeBanner {
@@ -921,6 +1004,9 @@ mod tests {
         }
         fn missed(&self, m: Missed) {
             self.missed.lock().unwrap().push((m.times, m.in_a_row, m.to_the_end));
+        }
+        fn flicker(&self, times: u32) {
+            *self.flickers.lock().unwrap() = times;
         }
     }
     fn shown(n: &Notice) -> Banner {
@@ -1096,16 +1182,23 @@ mod tests {
         assert_eq!((s.check(after(250)), *f.raised.lock().unwrap()), (Check::default(), 1));
         // Covered again, and put back on top each time.
         for i in 1..100 {
-            see(if i % 4 == 0 { Look::Hidden } else { Look::Shown });
+            see(if i % 10 == 0 { Look::Hidden } else { Look::Shown });
             assert_eq!(s.check(after(250 + i * 250)), Check::default(), "{i}");
         }
-        // Kept covered: raised each time, then the session ends.
+        // Kept covered: raised each time, then the session ends: at two seconds, or sooner, when a quarter of the looks in 10 s found it hidden.
         see(Look::Hidden);
-        for ms in (30_000..32_000).step_by(250) {
-            assert_eq!(s.check(after(ms)), Check::default(), "{ms}");
+        let mut ended = None;
+        for ms in (30_000..32_500).step_by(250) {
+            let c = s.check(after(ms));
+            if !c.end.is_empty() {
+                ended = Some((ms, c.end));
+                break;
+            }
         }
-        assert_eq!(s.check(after(32_000)).end, [(id, true)]);
-        assert_eq!(s.check(after(32_250)).end, [(id, false)], "said again, and logged once");
+        let (ms, end) = ended.expect("it ends");
+        assert!(ms <= 32_000, "{ms}");
+        assert_eq!(end, [(id, true)]);
+        assert_eq!(s.check(after(ms + 250)).end, [(id, false)], "said again, and logged once");
     }
 
     #[test]
@@ -1185,10 +1278,10 @@ mod tests {
         assert!(ended <= 2_250, "ended after {ended} ms of looks that found it hidden");
     }
 
-    /// When the session ends, counting looks 250 ms apart, for a run of looks (`None`: it never ends).
-    fn ends_at(looks: impl Iterator<Item = Look>) -> Option<usize> {
+    /// When the session ends, counting looks 250 ms apart, for a run of looks (`None`: it never ends), under `rules`.
+    fn ends_at(rules: Rules, looks: impl Iterator<Item = Look>) -> Option<usize> {
         let f = Fake::default();
-        let s = BannerSink::new(f.clone());
+        let s = BannerSink::with_rules(f.clone(), rules);
         let mut at = Instant::now();
         assert!(s.session_started([1; 16], notice()));
         for (i, look) in looks.enumerate() {
@@ -1201,30 +1294,77 @@ mod tests {
         None
     }
 
-    /// Every run of looks up to six long, repeated: the session ends no later than at f4553d66, where a look on the secure desktop counted as
-    /// seen and one just after it was judged as any other.
+    /// Every run of looks up to six long, repeated. The session never ends later than at f4553d66 (where a look on the secure desktop counted
+    /// as seen, and a shown look repaid time one for one), and it ends for every one where a quarter or more of the looks that count (those not
+    /// on the secure desktop) found the notice hidden, which f4553d66 did not for a cover that went away before each look.
     #[test]
-    fn no_mix_of_looks_on_and_after_the_secure_desktop_keeps_a_covered_notice_up_longer_than_before() {
+    fn no_mix_of_looks_keeps_a_covered_notice_up_longer_than_before_and_a_quarter_hidden_always_ends() {
         use Look::{Hidden, Passing, Shown, Silent};
         let before = |l: Look| if l == Passing { Shown } else { l };
         let kinds = [Shown, Hidden, Passing, Silent];
-        let mut runs = 0;
+        let (mut runs, mut newly) = (0, 0);
         for len in 1..=6u32 {
             for n in 0..4usize.pow(len) {
                 let pattern: Vec<Look> = (0..len).map(|i| kinds[n / 4usize.pow(i) % 4]).collect();
-                let run = |map: &dyn Fn(Look) -> Look| ends_at(pattern.iter().cycle().take(200).map(|l| map(*l)));
-                let (now, old) = (run(&|l| l), run(&before));
+                let now = ends_at(Rules::NOW, pattern.iter().cycle().take(300).copied());
+                let old = ends_at(Rules::F4553D66, pattern.iter().cycle().take(300).map(|l| before(*l)));
                 assert!(old.map_or(true, |o| now.is_some_and(|n| n <= o)), "{pattern:?}: now {now:?}, before {old:?}");
+                let counted = pattern.iter().filter(|l| **l != Passing).count();
+                let hidden = pattern.iter().filter(|l| **l == Hidden).count();
+                if counted > 0 && hidden * 4 >= counted {
+                    assert!(now.is_some(), "{pattern:?}: {hidden} of {counted} hidden, and it never ends");
+                }
+                newly += usize::from(now.is_some() && old.is_none());
                 runs += 1;
             }
         }
-        assert!(runs > 5_000, "{runs}");
-        // The loop that stays within the grace: on the secure desktop, then hidden just after it.
-        assert!(ends_at([Passing, Hidden, Hidden].into_iter().cycle().take(200)).is_some());
-        assert!(ends_at([Passing, Hidden].into_iter().cycle().take(200)).is_some());
-        // A look on the secure desktop on its own never ends one, nor does a good session for one honest Ctrl+Alt+Del.
-        assert_eq!(ends_at([Passing].into_iter().cycle().take(200)), None);
-        assert_eq!(ends_at([Shown, Shown, Passing, Hidden, Passing, Shown].into_iter().cycle().take(200)), None);
+        assert!(runs > 5_000 && newly > 50, "{runs} {newly}");
+        // The cover that goes away before each look, and the secure desktop loops, end.
+        assert!(ends_at(Rules::NOW, [Hidden, Shown].into_iter().cycle().take(300)).is_some());
+        assert_eq!(ends_at(Rules::F4553D66, [Hidden, Shown].into_iter().cycle().take(300)), None, "which f4553d66 never ended");
+        assert!(ends_at(Rules::NOW, [Passing, Hidden, Hidden].into_iter().cycle().take(300)).is_some());
+        // A look on the secure desktop on its own never ends one.
+        assert_eq!(ends_at(Rules::NOW, [Passing].into_iter().cycle().take(300)), None);
+    }
+
+    /// An honest session is not ended: one Ctrl+Alt+Del, a toast that covers it for a second, the Start menu opened once, a cover now and then.
+    #[test]
+    fn an_honest_session_is_not_ended() {
+        use Look::{Hidden, Passing, Shown};
+        let steady = || std::iter::repeat(Shown).take(40);
+        let tail = || std::iter::repeat(Shown).take(200);
+        let session = |event: Vec<Look>| steady().chain(event).chain(tail());
+        assert_eq!(ends_at(Rules::NOW, session(vec![Passing; 8])), None, "one Ctrl+Alt+Del");
+        assert_eq!(ends_at(Rules::NOW, session([vec![Passing; 2], vec![Hidden; 2]].concat())), None, "and its way back");
+        assert_eq!(ends_at(Rules::NOW, session(vec![Hidden; 4])), None, "a toast");
+        assert_eq!(ends_at(Rules::NOW, session(vec![Hidden; 3])), None, "the Start menu, once");
+        let twice = steady().chain([Hidden; 3]).chain(steady()).chain([Hidden; 4]).chain(tail());
+        assert_eq!(ends_at(Rules::NOW, twice), None, "two, a while apart");
+        let now_and_then = (0..300).map(|i| if i % 10 == 9 { Hidden } else { Shown });
+        assert_eq!(ends_at(Rules::NOW, now_and_then), None, "one look in ten");
+    }
+
+    /// A cover that goes away just before each look shows in the log as a count that rises.
+    #[test]
+    fn a_banner_shown_again_just_after_a_hidden_look_is_counted() {
+        let f = Fake::default();
+        let s = BannerSink::new(f.clone());
+        let mut at = Instant::now();
+        assert!(s.session_started([1; 16], notice()));
+        for (i, look) in [Look::Hidden, Look::Shown, Look::Shown, Look::Hidden, Look::Shown].into_iter().enumerate() {
+            *f.seen.lock().unwrap() = Some(look);
+            at += Duration::from_millis(250);
+            s.check(at);
+            assert_eq!(*f.flickers.lock().unwrap(), [0, 1, 1, 1, 2][i], "{i}");
+        }
+        // A cover that is lifted a second later is none.
+        *f.seen.lock().unwrap() = Some(Look::Hidden);
+        at += Duration::from_millis(250);
+        s.check(at);
+        *f.seen.lock().unwrap() = Some(Look::Shown);
+        at += Duration::from_millis(1_000);
+        s.check(at);
+        assert_eq!(*f.flickers.lock().unwrap(), 2);
     }
 
     #[test]
