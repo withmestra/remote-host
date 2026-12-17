@@ -246,3 +246,11 @@ fn the_banners_this_host_starts_are_listed_for_the_standby_and_taken_off_when_th
     assert!(has(&body(c, "pub fn clear_old(arg: &str)"), "publish(|b| b.clear());"), "an earlier host's list is cleared at the start");
     assert!(has(&body(c, "fn publish("), "mestra_host::pids::write_atomic(&dir, mestra_host::pids::FILE"), "written whole");
 }
+
+#[test]
+fn a_look_that_was_dropped_unrun_is_made_again_and_never_panics() {
+    let on = body(NOTICE_WIN, "fn on_desktop<T: Send + 'static, F: FnOnce() -> T + Send + Copy>(");
+    assert!(!has(&on, "was dropped"), "no panic for a dropped job: that would end the host");
+    assert!(has(&on, "Err(_) => continue,"), "it is built again from `f` and sent again");
+    assert!(on.find("loop {").unwrap() < on.find("sync_channel(1)").unwrap(), "with a new channel each time");
+}

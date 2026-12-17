@@ -203,29 +203,33 @@ const LOOK_THREAD: &str = "mestra-look";
 fn on_desktop<T: Send + 'static, F: FnOnce() -> T + Send + Copy>(f: F) -> T {
     debug_assert!(std::thread::current().name() != Some(LOOK_THREAD), "a look at the desktop asked for another");
     static THREAD: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
-    let (done, result) = std::sync::mpsc::sync_channel(1);
-    let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
-        let _ = done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
-    });
-    // SAFETY: this function does not return until the job has run and sent its result, or has been dropped unrun; `F: Copy` and `T: 'static`
-    // leave nothing for the look thread to do with what the job borrows after that.
-    let mut job: Job = unsafe { std::mem::transmute(job) };
     loop {
-        let mut thread = THREAD.lock().unwrap();
-        let tx = thread.get_or_insert_with(look_thread);
-        match tx.send(job) {
-            Ok(()) => break,
-            Err(std::sync::mpsc::SendError(back)) => {
-                // The thread is gone: another is made, and the job goes to it.
-                job = back;
-                *thread = None;
+        let (done, result) = std::sync::mpsc::sync_channel(1);
+        let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+            let _ = done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+        });
+        // SAFETY: this function does not return until the job has run and sent its result, or has been dropped unrun; `F: Copy` and `T: 'static`
+        // leave nothing for the look thread to do with what the job borrows after that.
+        let mut job: Job = unsafe { std::mem::transmute(job) };
+        loop {
+            let mut thread = THREAD.lock().unwrap();
+            let tx = thread.get_or_insert_with(look_thread);
+            match tx.send(job) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::SendError(back)) => {
+                    // The thread is gone: another is made, and the job goes to it.
+                    job = back;
+                    *thread = None;
+                }
             }
         }
-    }
-    match result.recv() {
-        Ok(Ok(out)) => out,
-        Ok(Err(panic)) => std::panic::resume_unwind(panic),
-        Err(_) => panic!("a look at the desktop was dropped"),
+        match result.recv() {
+            Ok(Ok(out)) => return out,
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            // The thread ended (it could not get to the user's desktop) with this job still queued, and dropped it unrun. `f` is `Copy`, so it
+            // is made again and sent again, to a new thread. A dropped job must not panic: that would end the host and every session.
+            Err(_) => continue,
+        }
     }
 }
 
