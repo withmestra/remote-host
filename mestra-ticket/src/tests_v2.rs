@@ -191,3 +191,32 @@ fn v2_goes_through_admit_with_the_lifetime_cap_and_single_use() {
         .admit(edge.as_bytes(), SessionKind::Desktop, 1100, 0)
         .is_ok());
 }
+
+fn uuid_bytes(text: &str) -> [u8; 16] {
+    hex::decode(text.replace('-', "")).unwrap().try_into().unwrap()
+}
+
+/// Tickets that a lenient port takes and this crate refuses (`testdata/ticket_edge_vectors.json`, shared with the Android port).
+#[test]
+fn edge_vectors() {
+    let v: Value = serde_json::from_str(include_str!("../testdata/ticket_edge_vectors.json")).unwrap();
+    let key_bytes: [u8; 32] = hex::decode(v["public_key_hex"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let pk = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes).unwrap();
+    let vectors = v["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 3);
+    for e in vectors {
+        let name = e["name"].as_str().unwrap();
+        let (ticket, now, skew) = (e["ticket"].as_str().unwrap(), e["now"].as_i64().unwrap(), e["skew"].as_i64().unwrap());
+        // The debug name of the error, lowercase, without underscores: `Malformed`, `Signature`, `TooLong`.
+        let want = e["expect"].as_str().unwrap().replace('_', "");
+        let got = match e["stage"].as_str().unwrap() {
+            "verify" => format!("{:?}", verify_at(&pk, ticket).expect_err(name)),
+            "admit" => {
+                let mut ver = Verifier::new(pk, uuid_bytes(e["screen_id"].as_str().unwrap()), MemNonceStore::new(8, 120));
+                format!("{:?}", ver.admit(ticket.as_bytes(), SessionKind::Desktop, now, skew).err().expect(name))
+            }
+            other => panic!("{other}"),
+        };
+        assert_eq!(got.to_lowercase(), want, "{name}");
+    }
+}

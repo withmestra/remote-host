@@ -1,0 +1,31 @@
+{
+ "spec": "Tickets a lenient port takes and the Rust crate refuses. Signed with the seed of ticket_vectors.json. stage verify: verify_at; admit: Verifier::admit (screen_id is the verifier's).",
+ "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+ "vectors": [
+  {
+   "name": "spare bits set in the last character",
+   "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQEAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XsQ2dzfbpqbNH-wFImbtFFya-t5ASgYcub538C7rNtkrsJlc1xNlt9-arlIxT-Kol5qRSUm1eXNKiAMgAR",
+   "now": 1800000001,
+   "skew": 0,
+   "stage": "verify",
+   "expect": "malformed"
+  },
+  {
+   "name": "S plus the group order",
+   "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQEAAAAAa0nSAAAAAABrSdMsAAECAwQFBgcICQoLDA0OD8of2XsQ2dzfbpqbNH-wFImbtFFya-t5ASgYcub538C7ma9aC93IhbQjM9chSbMn2j-Kol5qRSUm1eXNKiAMgBQ",
+   "now": 1800000001,
+   "skew": 0,
+   "stage": "verify",
+   "expect": "signature"
+  },
+  {
+   "name": "lifetime that overflows a subtraction",
+   "ticket": "AREREREiIkMzhERVVVVVVVWqqqqqu7tMzI3d7u7u7u7uASNFZ4mrTN6PASNFZ4mrzQGAAAAAAAAAAH__________AAECAwQFBgcICQoLDA0OD1K9dk74H6JkBLFu9QacFCOhgWj2i5fHRehtaBo4r2UjjPJNJZ3v2t3KUTfNHktHXa5tmEo6uL9RC_bAtX9XAgk",
+   "now": 1800000001,
+   "skew": 0,
+   "stage": "admit",
+   "screen_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+   "expect": "too_long"
+  }
+ ]
+}
