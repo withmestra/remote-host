@@ -308,17 +308,28 @@ pub const FLICKER: Duration = Duration::from_millis(300);
 /// How far back the looks are counted for the share that found it hidden.
 pub const SHARE_WINDOW: Duration = Duration::from_secs(10);
 
-/// The share is judged only over a full window: looks that span at least this much of [`SHARE_WINDOW`] (less than all of it, as a look takes time and the gaps vary), and at least [`SHARE_FROM`] of them. So
-/// one honest cover (a toast, a menu, a display reset) is never judged faster than by the [`BACK_WITHIN`] rule, however early in the session.
+/// The share is judged only over a full window: looks whose gaps add up to at least this much of [`SHARE_WINDOW`] (less than all of it, as a
+/// look takes time and the gaps vary), and at least [`SHARE_FROM`] of them. So one honest cover (a toast, a menu, a display reset) is never
+/// judged faster than by the [`BACK_WITHIN`] rule, however early in the session.
 pub const SHARE_SPAN: Duration = Duration::from_secs(8);
 
-/// See [`SHARE_SPAN`]. About 40 looks fit in 10 s at the mean interval of [`look_interval`].
-pub const SHARE_FROM: usize = 20;
+/// See [`SHARE_SPAN`]. Only a floor: the span says when the window is full. A count of looks would not do, as a flickering cover slows the
+/// looks (to about two a second, from nearly four), and a count that needs twenty of them in the window would never be reached.
+pub const SHARE_FROM: usize = 8;
 
-/// The session ends when this share of the looks in the window found the banner hidden: a quarter. A look is at a random time ([`look_interval`]),
-/// so the share of looks that find it hidden is the share of the time it is hidden, and no cover hides it for more than about a fifth of the
-/// time for long. A Player that puts another window above the notice must do so rarely (at most once every 10 s: about one look in 40).
-pub const SHARE_OF: (usize, usize) = (1, 4);
+/// The time a full window stands for, when a window is cut at a look and so a little short of [`SHARE_WINDOW`] (the looks are at most a second
+/// apart). The share is of this at least, so a window cut early at 8 s does not judge a cover of 2 s, which is the [`BACK_WITHIN`] rule's.
+pub const SHARE_FULL: Duration = Duration::from_secs(9);
+
+/// One gap between looks counts for no more than this, so a stalled host (a suspended PC) does not make one look the whole window.
+pub const SHARE_GAP_MAX: Duration = Duration::from_secs(2);
+
+/// The session ends when this share or more of the time in the window was found hidden: a quarter. Each look stands for the time since the
+/// one before it, and a look that finds the banner hidden makes that time hidden. A look is at a random time ([`look_interval`]), so this is
+/// the share of the time it is hidden, and no cover hides it for more than about a fifth of the time for long. It does not depend on how often
+/// the host looks: a slow look that finds it hidden weighs more. A Player that puts another window above the notice must do so rarely (at
+/// most once every 10 s).
+pub const SHARE_OF: (u128, u128) = (1, 4);
 
 /// How long to wait before the next look, for a random number from the operating system. The gaps are exponential (memoryless): 20 ms and an
 /// exponential with a mean of 230 ms, cut off at one second, about 247 ms on average. Looks at fixed times can be learned by whoever covers the
@@ -568,8 +579,10 @@ struct Up<B> {
     hidden: u32,
     missed: Missed,
     said: Option<Instant>,
-    /// The recent looks, with whether each found it hidden (not those on the secure desktop), for [`Rules::share`].
-    looks: VecDeque<(Instant, bool)>,
+    /// The recent looks: when, the time since the look before (at most [`SHARE_GAP_MAX`]), and whether it found it hidden (not those on the
+    /// secure desktop), for [`Rules::share`]. And when the last look of any kind was.
+    looks: VecDeque<(Instant, Duration, bool)>,
+    last_look: Option<Instant>,
     /// When a look last found it hidden, and how often a look found it shown again within [`FLICKER`] of that.
     last_hidden: Option<Instant>,
     flickers: u32,
@@ -596,26 +609,37 @@ impl<B> Up<B> {
             missed: Missed::default(),
             said: None,
             looks: VecDeque::new(),
+            last_look: None,
             last_hidden: None,
             flickers: 0,
         }
     }
 
-    /// Takes in a look for the share of them that found it hidden: true when [`SHARE_OF`] or more of the looks in the last [`SHARE_WINDOW`]
-    /// did, over a full window ([`SHARE_SPAN`], [`SHARE_FROM`]). A look on the secure desktop is no look.
+    /// Takes in a look for the share of the time that was found hidden: true when [`SHARE_OF`] or more of the time in the last [`SHARE_WINDOW`]
+    /// was, over a full window ([`SHARE_SPAN`], [`SHARE_FROM`]). A look stands for the time since the one before it; the first look in the
+    /// window has its gap counted too (the window is cut at a look, not between two), but not towards the span. A look on the secure desktop is no look, and its time is not counted.
     fn share(&mut self, look: Look, now: Instant) -> bool {
+        let before = self.last_look.replace(now);
         let hidden = match look {
             Look::Passing => return false,
             Look::Hidden | Look::Gone => true,
             Look::Shown | Look::Silent => false,
         };
-        self.looks.push_back((now, hidden));
-        while self.looks.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > SHARE_WINDOW) {
+        let Some(before) = before else { return false }; // the first look has no gap
+        let gap = now.saturating_duration_since(before).min(SHARE_GAP_MAX);
+        self.looks.push_back((now, gap, hidden));
+        while self.looks.front().is_some_and(|(t, _, _)| now.saturating_duration_since(*t) > SHARE_WINDOW) {
             self.looks.pop_front();
         }
-        let n = self.looks.iter().filter(|(_, h)| *h).count();
-        let span = self.looks.front().map_or(Duration::ZERO, |(t, _)| now.saturating_duration_since(*t));
-        self.looks.len() >= SHARE_FROM && span >= SHARE_SPAN && n * SHARE_OF.1 >= self.looks.len() * SHARE_OF.0
+        let (mut all, mut hid) = (0u128, 0u128);
+        for (_, gap, h) in &self.looks {
+            all += gap.as_millis();
+            hid += if *h { gap.as_millis() } else { 0 };
+        }
+        let span = all - self.looks.front().map_or(0, |(_, gap, _)| gap.as_millis());
+        self.looks.len() >= SHARE_FROM
+            && span >= SHARE_SPAN.as_millis()
+            && hid * SHARE_OF.1 >= all.max(SHARE_FULL.as_millis()) * SHARE_OF.0
     }
 
     /// A look found it shown: whether that is within [`FLICKER`] of one that found it hidden.
@@ -1443,6 +1467,84 @@ mod tests {
             }
         }
         None
+    }
+
+    /// A cover that flickers up for 100 to 300 ms and down for 250 to 700 ms (up about 0.27 of the time) over a host whose looks each take
+    /// `extra_ms` more than [`look_interval`], as they do under churn on a real PC. When the session ends, in ms from the cover's start
+    /// (`None`: not within 40 s), and how many looks a second the host made.
+    fn flicker_ends(rules: Rules, seed: u64, extra_ms: u64) -> (Option<u128>, f64) {
+        let f = Fake::default();
+        let s = BannerSink::with_rules(f.clone(), rules);
+        let t0 = Instant::now();
+        let mut rng = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for _ in 0..8 {
+            rng.next();
+        }
+        assert!(s.session_started([1; 16], notice()));
+        // The cover's bands: (start, end) of each time it is up, in ms.
+        let mut bands = Vec::new();
+        let mut t = 0u64;
+        while t < 41_000 {
+            t += 250 + u64::from(rng.next()) % 451;
+            let up = 100 + u64::from(rng.next()) % 201;
+            bands.push((t, t + up));
+            t += up;
+        }
+        let mut at = t0;
+        for i in 1..=400u32 {
+            at += look_interval(rng.next()) + Duration::from_millis(extra_ms);
+            let ms = (at - t0).as_millis() as u64;
+            let covered = bands.iter().any(|(a, b)| (*a..*b).contains(&ms));
+            *f.seen.lock().unwrap() = Some(if covered { Look::Hidden } else { Look::Shown });
+            if !s.check(at).end.is_empty() {
+                return (Some(ms.into()), f64::from(i) * 1000.0 / ms as f64);
+            }
+            if ms > 40_000 {
+                return (None, f64::from(i) * 1000.0 / ms as f64);
+            }
+        }
+        (None, 0.0)
+    }
+
+    /// The share rule ends a flickering cover whatever the look rate, because it weighs the time between looks and not their number. The looks
+    /// here take 1.9 and 1.5 a second (the real PC fell from 3.8 to 2.1 under such a cover). The old rule, which needed twenty looks in the window,
+    /// left seed 31 at 1.9 a second (and others) to the two-second rule alone, which took more than 40 s. At about 20 looks in a window of 10 s
+    /// the share has a spread of 0.1 around the cover's 0.3, so some windows fall under a quarter by chance: the time to end is about 10 s on
+    /// the median, not at most 12 s for every seed.
+    #[test]
+    fn a_flickering_cover_is_ended_by_the_share_at_slow_look_rates() {
+        for (extra, rate) in [(280u64, 1.9f64), (420, 1.5)] {
+            let (mut ends, mut rates) = (Vec::new(), Vec::new());
+            for seed in 1..=240u64 {
+                let (end, per_s) = flicker_ends(Rules::NOW, seed, extra);
+                rates.push(per_s);
+                ends.push(end.unwrap_or_else(|| panic!("seed {seed}, {rate} looks a second: not ended in 40 s")));
+            }
+            let mean = rates.iter().sum::<f64>() / rates.len() as f64;
+            assert!((mean - rate).abs() < 0.15, "{mean} looks a second, not {rate}");
+            ends.sort_unstable();
+            let (median, p90) = (ends[120], ends[216]);
+            assert!(median <= 12_000 && p90 <= 25_000, "{rate} looks a second: median {median} ms, 90th {p90} ms, slowest {}", ends[239]);
+        }
+    }
+
+    /// A cover at a fifth of the time, at the slow look rate, does not trip the share.
+    #[test]
+    fn a_cover_at_a_fifth_of_the_time_is_not_ended_by_the_share_at_slow_look_rates() {
+        use Look::{Hidden, Shown};
+        for gap_ms in [520u64, 667] {
+            for phase in 0..5usize {
+                let f = Fake::default();
+                let s = BannerSink::new(f.clone());
+                let mut at = Instant::now();
+                assert!(s.session_started([1; 16], notice()));
+                for i in 0..400usize {
+                    at += Duration::from_millis(gap_ms);
+                    *f.seen.lock().unwrap() = Some(if (i + phase) % 5 == 0 { Hidden } else { Shown });
+                    assert!(s.check(at).end.is_empty(), "gap {gap_ms} ms, phase {phase}: ended at look {i}");
+                }
+            }
+        }
     }
 
     #[test]

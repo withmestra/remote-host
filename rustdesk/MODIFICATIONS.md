@@ -58,8 +58,9 @@ change set is the difference from it.
   inputs, and a press past that is refused (`mestra-host/src/held.rs`, `src/server/input_service.rs`).
 - A cover that goes away just before each look no longer keeps the notice hidden: the looks are at random times (exponential gaps, 20 ms to
   1 s, about 250 ms on average, from the operating system's random source), on one long-lived thread, with the pixels read first; a look that finds the notice shown (or its window frozen) repays a quarter of the unseen time; and the session
-  also ends when a quarter or more of the looks in 10 s found it hidden, judged only over a full window (at least 20 looks spanning 9 s; those on
-  the secure desktop are not counted). A look that finds it shown again within 300 ms of a hidden one is counted in the log
+  also ends when a quarter or more of the time in 10 s was found hidden (each look stands for the time since the one before it, so a slow
+  look weighs more and slowing the looks does not dodge it), judged only over a full window (at least 8 looks spanning 8 s; those on the secure
+  desktop are not counted). A look that finds it shown again within 300 ms of a hidden one is counted in the log
   (`mestra-host/src/notice.rs`, `src/mestra/mod.rs`, `src/mestra/notice_win.rs`).
 - The banner processes the host starts are listed in `notice-pids` in its state folder (SYSTEM and Administrators only, set by the installer), one
   line each with the process id and creation time, written whole and removed when the banner ends, so that the standby can tell them from
