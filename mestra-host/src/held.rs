@@ -95,3 +95,50 @@ impl<K: Hash + Eq + Copy> Held<K> {
         self.down.is_empty()
     }
 }
+
+/// How many times a release is looked at again while it is still seen down, and the wait between looks (ms). Windows has not taken an
+/// injected up event yet when the call returns.
+pub const SETTLE_CHECKS: usize = 10;
+pub const SETTLE_WAIT_MS: u64 = 2;
+
+/// Whether a key or button that has just been let go of is still down after it has had a chance to settle: looks at once, and while it is
+/// still seen down, waits and looks again, up to `SETTLE_CHECKS` looks in all. Up at once costs no wait.
+pub fn still_down_after_settle(mut is_down: impl FnMut() -> bool, mut wait: impl FnMut()) -> bool {
+    for look in 0..SETTLE_CHECKS {
+        if !is_down() {
+            return false;
+        }
+        if look + 1 < SETTLE_CHECKS {
+            wait();
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    #[test]
+    fn up_at_once_is_up_with_no_wait() {
+        let (mut looks, mut waits) = (0, 0);
+        assert!(!still_down_after_settle(|| { looks += 1; false }, || waits += 1));
+        assert_eq!((looks, waits), (1, 0));
+    }
+
+    #[test]
+    fn down_then_up_after_k_looks_is_up() {
+        for k in 1..SETTLE_CHECKS {
+            let (mut looks, mut waits) = (0, 0);
+            assert!(!still_down_after_settle(|| { looks += 1; looks <= k }, || waits += 1));
+            assert_eq!((looks, waits), (k + 1, k));
+        }
+    }
+
+    #[test]
+    fn never_up_is_down_after_the_bound() {
+        let (mut looks, mut waits) = (0, 0);
+        assert!(still_down_after_settle(|| { looks += 1; true }, || waits += 1));
+        assert_eq!((looks, waits), (SETTLE_CHECKS, SETTLE_CHECKS - 1));
+    }
+}

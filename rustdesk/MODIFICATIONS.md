@@ -42,6 +42,8 @@ change set is the difference from it.
 - **17 December, 1.5.5-mestra.3.** When a session ends, for any reason, every key and mouse button it holds is let go of at once, where a key
   waited for a six-minute timeout and a button was never let go (`mestra-host/src/held.rs`, `src/server/input_service.rs`,
   `src/server/connection.rs`).
+- At session end a released key or mouse button is judged still down only if it is still seen down after up to 10 looks 2 ms apart, as Windows
+  has not taken the up event when the call returns (`mestra-host/src/held.rs`, `src/server/input_service.rs`).
 - The host tells the Player, in `STATUS ended`, which sessions the viewer closed itself: the viewer's close reason, as against a dropped link
   (`mestra-host/src/sessions.rs`, `mestra-host/src/control.rs`, `src/mestra/signal.rs`, `src/server/connection.rs`); only the close of the session's
   desktop connection counts, not a file connection's. Known, low: a viewer that closes and reconnects the same session before the next

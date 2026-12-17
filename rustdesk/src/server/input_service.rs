@@ -1038,7 +1038,8 @@ fn release_record_key(record_key: KeysDown) -> bool {
                     key,
                     Key::Shift | Key::Control | Key::Alt | Key::Meta | Key::RightShift | Key::RightControl | Key::RightAlt | Key::RWin
                 );
-                !(modifier && get_modifier_state(key, &mut en))
+                // Windows may not have taken the key-up yet: only a modifier still down after a moment is down.
+                !(modifier && settle_down(|| get_modifier_state(key, &mut en)))
             }
         }
     };
@@ -1080,7 +1081,13 @@ fn release_button(button: i32) -> bool {
     let Some(button) = mouse_button(button) else { return true };
     let mut en = ENIGO.lock().unwrap();
     en.mouse_up(button);
-    !button_is_down(button)
+    // Windows may not have taken the button-up yet: only one still down after a moment is down.
+    !settle_down(|| button_is_down(button))
+}
+
+/// Whether `is_down` still says down after the up event has had a moment to land.
+fn settle_down(is_down: impl FnMut() -> bool) -> bool {
+    mestra_host::held::still_down_after_settle(is_down, || std::thread::sleep(std::time::Duration::from_millis(mestra_host::held::SETTLE_WAIT_MS)))
 }
 
 thread_local! {
