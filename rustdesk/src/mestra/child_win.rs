@@ -29,7 +29,7 @@ fn publish(change: impl FnOnce(&mut mestra_host::pids::Banners)) {
     let banners = list.get_or_insert_with(Default::default);
     change(banners);
     let dir = super::state_dir();
-    if let Err(e) = mestra_host::pids::write_atomic(&dir, mestra_host::pids::FILE, &banners.render()) {
+    if let Err(e) = mestra_host::pids::write_atomic_retried(&dir, mestra_host::pids::FILE, &banners.render()) {
         log::warn!("mestra notice: the list of banners could not be written: {e}");
     }
 }

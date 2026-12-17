@@ -981,3 +981,27 @@ fn the_banner_list_is_one_line_for_each_with_its_creation_time_and_is_written_wh
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_write_the_standby_blocks_is_tried_again_five_times_and_then_given_up() {
+    use crate::pids::{retry, TRIES};
+    assert_eq!(TRIES, 5);
+    for failures in 0..8u32 {
+        let (mut calls, mut pauses) = (0, 0);
+        let got = retry(
+            TRIES,
+            || {
+                calls += 1;
+                if calls <= failures { Err(calls) } else { Ok(()) }
+            },
+            || pauses += 1,
+        );
+        let tries = (failures + 1).min(TRIES);
+        assert_eq!(calls, tries, "{failures} failures");
+        assert_eq!(pauses, tries - 1, "a pause between tries, none after the last");
+        assert_eq!(got.is_ok(), failures < TRIES, "{failures} failures");
+        if failures >= TRIES {
+            assert_eq!(got, Err(TRIES), "the last error is the one that is kept");
+        }
+    }
+}

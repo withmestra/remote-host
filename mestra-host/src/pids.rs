@@ -54,6 +54,29 @@ impl Banners {
     }
 }
 
+/// How often a write is tried, and how long to wait between tries. The standby reads the file about once a second without letting it be
+/// replaced, so the rename can fail for the few milliseconds it holds it open.
+pub const TRIES: u32 = 5;
+pub const PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Does `op` until it works, at most `tries` times, calling `pause` between tries; the last error if none did.
+pub fn retry<E>(tries: u32, mut op: impl FnMut() -> Result<(), E>, mut pause: impl FnMut()) -> Result<(), E> {
+    let mut last = op();
+    for _ in 1..tries {
+        if last.is_ok() {
+            break;
+        }
+        pause();
+        last = op();
+    }
+    last
+}
+
+/// [`write_atomic`], tried [`TRIES`] times [`PAUSE`] apart.
+pub fn write_atomic_retried(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    retry(TRIES, || write_atomic(dir, name, text), || std::thread::sleep(PAUSE))
+}
+
 /// Writes `text` to `dir/name` whole or not at all: to a temporary file in the same folder, then renamed over it.
 pub fn write_atomic(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));

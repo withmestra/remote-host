@@ -244,7 +244,7 @@ fn the_banners_this_host_starts_are_listed_for_the_standby_and_taken_off_when_th
     assert!(has(&body(c, "pub fn start(arg: &str)"), "publish(|b| b.add(pid, made));"), "listed once it is running");
     assert!(has(&body(c, "fn drop(&mut self)"), "publish(|b| b.remove(pid));"), "and off the list when it ends");
     assert!(has(&body(c, "pub fn clear_old(arg: &str)"), "publish(|b| b.clear());"), "an earlier host's list is cleared at the start");
-    assert!(has(&body(c, "fn publish("), "mestra_host::pids::write_atomic(&dir, mestra_host::pids::FILE"), "written whole");
+    assert!(has(&body(c, "fn publish("), "mestra_host::pids::write_atomic_retried(&dir, mestra_host::pids::FILE"), "written whole, and again if the standby has it open");
 }
 
 #[test]
