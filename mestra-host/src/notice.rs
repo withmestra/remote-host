@@ -309,8 +309,9 @@ pub const FLICKER: Duration = Duration::from_millis(300);
 pub const SHARE_WINDOW: Duration = Duration::from_secs(10);
 
 /// The share is judged only over a full window: looks that span at least this much of [`SHARE_WINDOW`] (less than all of it, as a look takes time
-/// and the gaps vary), and at least [`SHARE_FROM`] of them. So one honest cover (a toast, a menu, a display reset) is never judged faster than
-/// by the [`BACK_WITHIN`] rule, however early in the session.
+/// and the gaps vary), and at least [`SHARE_FROM`] of them. So a cover is never judged by the share early in the session. A short honest cover
+/// (a toast, a menu, a display reset) near 2 s is not safe from it: the share ends about one lone 1.9 s cover in eight at the normal rate, and
+/// the [`BACK_WITHIN`] rule ends one at about the same line.
 pub const SHARE_SPAN: Duration = Duration::from_secs(8);
 
 /// See [`SHARE_SPAN`]. About 40 looks fit in 10 s at the mean interval of [`look_interval`]. When the looks are slower (a flickering cover
@@ -318,7 +319,8 @@ pub const SHARE_SPAN: Duration = Duration::from_secs(8);
 /// they are, up to [`SHARE_MAX_AGE`]: at 2 looks a second it stretches to about 10 s, at 1 a second to about 20 s. Looks are counted, not timed,
 /// as a count is a fair sample of the time whatever the cover does: the looks are at random times, with gaps that have no memory. The trade-off:
 /// a flickering cover is still ended on a slow PC, but a quarter of 20 looks is only 5, so an honest cover of about 2 s can end a session at
-/// 2 looks a second (a few in a hundred) that the [`BACK_WITHIN`] rule alone would have kept. At 4 looks a second it cannot.
+/// 2 looks a second (a few in a hundred) that the [`BACK_WITHIN`] rule alone would have kept. At the normal rate about 1 lone 1.9 s cover in 8
+/// is ended by the share, the same as before (confirmed by simulating the old rule on the same seeds).
 pub const SHARE_FROM: usize = 20;
 
 /// No look older than this is counted, however few the looks. Below about 0.67 looks a second (20 do not fit) the share is never judged and
@@ -1591,7 +1593,7 @@ mod tests {
     /// is the cost of the stretched window on a slow PC: a session ends that the two-second rule would have kept. The caps are what was
     /// measured (61 and 407 at 1.9 a second, 0 and 158 at 1.5), with a little room.
     #[test]
-    fn one_honest_cover_is_not_ended_by_the_share_at_the_normal_rate_and_rarely_at_slow_ones() {
+    fn honest_covers_at_the_normal_rate_end_no_more_often_than_measured() {
         let trips = |extra: u64, later: bool| (1..=1000u64).filter(|seed| share_alone_ends(*seed, extra, later)).count();
         for (later, cap) in [(false, 140usize), (true, 310)] {
             let n = trips(0, later);
