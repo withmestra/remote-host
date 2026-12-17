@@ -308,9 +308,9 @@ pub const FLICKER: Duration = Duration::from_millis(300);
 /// How far back the looks are counted for the share that found it hidden.
 pub const SHARE_WINDOW: Duration = Duration::from_secs(10);
 
-/// The share is judged only over a full window: looks that span at least this much of [`SHARE_WINDOW`], and at least [`SHARE_FROM`] of them. So
+/// The share is judged only over a full window: looks that span at least this much of [`SHARE_WINDOW`] (less than all of it, as a look takes time and the gaps vary), and at least [`SHARE_FROM`] of them. So
 /// one honest cover (a toast, a menu, a display reset) is never judged faster than by the [`BACK_WITHIN`] rule, however early in the session.
-pub const SHARE_SPAN: Duration = Duration::from_secs(9);
+pub const SHARE_SPAN: Duration = Duration::from_secs(8);
 
 /// See [`SHARE_SPAN`]. About 40 looks fit in 10 s at the mean interval of [`look_interval`].
 pub const SHARE_FROM: usize = 20;
@@ -320,10 +320,14 @@ pub const SHARE_FROM: usize = 20;
 /// time for long. A Player that puts another window above the notice must do so rarely (at most once every 10 s: about one look in 40).
 pub const SHARE_OF: (usize, usize) = (1, 4);
 
-/// How long to wait before the next look, for a random number from the operating system: 100 to 400 ms, 250 on average. Looks at fixed times can be
-/// learned by whoever covers the notice, who then uncovers it just for each look.
+/// How long to wait before the next look, for a random number from the operating system. The gaps are exponential (memoryless): 20 ms and an
+/// exponential with a mean of 230 ms, cut off at one second, about 247 ms on average. Looks at fixed times can be learned by whoever covers the
+/// notice, who then uncovers it just for each look; with gaps that have no memory the time since the last look or the last raise says nothing of
+/// the next. The cut-off keeps a full window of looks about 10 s long (the oldest look in it is at least 9 s old, less the time a look takes).
 pub fn look_interval(random: u32) -> Duration {
-    Duration::from_millis(100 + ((u64::from(random) * 301) >> 32))
+    let u = (f64::from(random) + 0.5) / 4_294_967_296.0;
+    let ms = 20.0 + -(1.0 - u).ln() * 230.0;
+    Duration::from_millis(ms.min(1000.0) as u64)
 }
 
 /// The rules for how unseen time is told and repaid. Those of f4553d66 are kept for the tests to compare against.
@@ -1448,13 +1452,27 @@ mod tests {
             let end = fighter_ends(Some(seed * 7919)).unwrap_or_else(|| panic!("seed {seed}: it is never ended"));
             assert!(end < 200, "seed {seed}: ended after {end} looks");
         }
-        // The interval is 100 to 400 ms, and 250 on average.
+        // The gaps are exponential: 20 ms at least, a second at most, about 247 ms on average, and memoryless (the share of gaps over 250 ms is the
+        // same, whatever the gap before).
         let mut rng = Seeded(99);
-        let ms: Vec<u128> = (0..10_000).map(|_| look_interval(rng.next()).as_millis()).collect();
-        assert!(ms.iter().all(|m| (100..=400).contains(m)));
-        let mean = ms.iter().sum::<u128>() / 10_000;
-        assert!((240..=260).contains(&mean), "{mean}");
-        assert_eq!((look_interval(0), look_interval(u32::MAX)), (Duration::from_millis(100), Duration::from_millis(400)));
+        let ms: Vec<u128> = (0..40_000).map(|_| look_interval(rng.next()).as_millis()).collect();
+        assert!(ms.iter().all(|m| (20..=1000).contains(m)));
+        let mean = ms.iter().sum::<u128>() / 40_000;
+        assert!((235..=260).contains(&mean), "{mean}");
+        let over = |it: &mut dyn Iterator<Item = (&u128, &u128)>| {
+            let (mut n, mut k) = (0, 0);
+            for (a, b) in it {
+                if *a > 250 {
+                    n += 1;
+                    k += usize::from(*b > 250);
+                }
+            }
+            k as f64 / n as f64
+        };
+        let after_long = over(&mut ms.iter().zip(ms.iter().skip(1)));
+        let overall = ms.iter().filter(|m| **m > 250).count() as f64 / ms.len() as f64;
+        assert!((after_long - overall).abs() < 0.03, "{after_long} {overall}");
+        assert_eq!((look_interval(0), look_interval(u32::MAX)), (Duration::from_millis(20), Duration::from_millis(1000)));
     }
 
     /// A cover that goes away just before each look shows in the log as a count that rises.

@@ -75,9 +75,24 @@ fn has(src: &str, what: &str) -> bool {
 
 #[test]
 fn the_notice_is_asked_about_the_secure_desktop_at_both_ends_of_a_look_and_a_passing_one_is_neutral() {
-    assert_eq!(NOTICE_WIN.matches("let before = is_secure();").count(), 1, "asked at the start");
-    assert!(has(NOTICE_WIN, "secure_now(before, is_secure())"), "and at the end of the look");
+    let see = body(NOTICE_WIN, "fn see(b: &Child) -> Seen");
+    assert!(has(&see, "before = Some(is_secure());"), "asked straight after the pixels are read");
+    assert!(has(&see, "secure_now(before, is_secure())"), "and at the end of the look");
     assert!(has(NOTICE_WIN, "if !matches!(look, Look::Shown | Look::Passing) {"), "a hidden look just after it is said as hidden, a passing one is not said");
+}
+
+#[test]
+fn a_look_reads_the_pixels_first_and_is_made_on_one_thread_that_lives_on() {
+    let f = body(NOTICE_WIN, "unsafe fn look_at(");
+    let first = f.find("read(at)").expect("the pixel read");
+    for later in ["GetLayeredWindowAttributes", "GetWindow(", "WindowFromPoint", "SendMessageTimeoutW", "is_cloaked("] {
+        assert!(first < f.find(later).unwrap_or_else(|| panic!("{later} is gone")), "{later} comes after the pixels");
+    }
+    let see = body(NOTICE_WIN, "fn see(b: &Child) -> Seen");
+    assert!(see.find("painted(at)").unwrap() < see.find("is_secure()").unwrap(), "and the secure desktop is asked after them");
+    let on = body(NOTICE_WIN, "fn on_desktop<T: Send>(");
+    assert!(!has(&on, "thread::scope") && !has(&on, "thread::spawn") && has(&on, "look_thread"), "no thread for each look");
+    assert!(has(NOTICE_WIN, "fn look_thread()") && has(NOTICE_WIN, ".name(\"mestra-look\".into())"));
 }
 
 const INPUT: &str = include_str!("../../rustdesk/src/server/input_service.rs");

@@ -125,29 +125,60 @@ impl BannerLauncher for WinLauncher {
     }
 }
 
-/// Runs `f` on a thread on the user's desktop, where the banner is: a thread finds and reaches only the windows of its own.
-fn on_desktop<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|s| {
-        let t = s.spawn(|| {
-            // SAFETY: a new thread has no window, so it can change desktop. The desktop is let go once the thread has used it.
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// The one thread that looks at the desktop, for the life of the process, on the user's desktop. A thread for every look could be seen from outside
+/// (a process's threads are listed), and whoever covers the notice could lift the cover as a look begins; with this one the host's threads do not
+/// change when it looks.
+fn look_thread() -> std::sync::mpsc::Sender<Job> {
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name("mestra-look".into())
+        .spawn(move || {
+            // SAFETY: a new thread has no window, so it can change desktop, and it keeps the desktop it changes to for as long as it lives.
             unsafe {
                 let desk = OpenDesktopW(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS.0 | DESKTOP_ENUMERATE.0 | DESKTOP_WRITEOBJECTS.0).ok();
-                let was = GetThreadDesktop(GetCurrentThreadId()).ok();
                 if let Some(d) = desk {
                     if let Err(e) = SetThreadDesktop(d) {
                         hbb_common::log::warn!("mestra notice: the user's desktop: {e}");
                     }
                 }
-                let out = f();
-                if let (Some(d), Some(was)) = (desk, was) {
-                    let _ = SetThreadDesktop(was);
-                    let _ = CloseDesktop(d);
-                }
-                out
             }
-        });
-        t.join().expect("a look at the desktop")
-    })
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        })
+        .expect("the look thread");
+    tx
+}
+
+/// Runs `f` on the look thread ([`look_thread`]), on the user's desktop, where the banner is: a thread finds and reaches only the windows of
+/// its own desktop. Waits for it, so `f` may borrow.
+fn on_desktop<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    static THREAD: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+    let (done, result) = std::sync::mpsc::sync_channel(1);
+    let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+        let _ = done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+    });
+    // SAFETY: this function does not return until the job has run and sent its result, or has been dropped unrun, so what it borrows outlives it.
+    let mut job: Job = unsafe { std::mem::transmute(job) };
+    loop {
+        let mut thread = THREAD.lock().unwrap();
+        let tx = thread.get_or_insert_with(look_thread);
+        match tx.send(job) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::SendError(back)) => {
+                // The thread is gone: another is made, and the job goes to it.
+                job = back;
+                *thread = None;
+            }
+        }
+    }
+    match result.recv() {
+        Ok(Ok(out)) => out,
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!("a look at the desktop was dropped"),
+    }
 }
 
 /// Windows shows its own desktop: the lock screen, the sign-in screen or an administrator's prompt. Any other that is not the user's, such
@@ -262,18 +293,24 @@ fn is_up(b: &Child) -> bool {
     unsafe { window_of(b).is_some_and(|h| IsWindowVisible(h).as_bool()) && see(b).drawn() }
 }
 
-/// On the banner's desktop ([`on_desktop`]).
+/// On the banner's desktop ([`on_desktop`]). The pixels are read first of all ([`look_at`]), and the question of the secure desktop comes straight
+/// after: the windows, the z-order and the answer of the banner take longer, and come last.
 fn see(b: &Child) -> Seen {
-    let before = is_secure();
-    let mut seen = Seen { secure: before, lingering: false, running: !b.has_exited(), window: None };
-    if !seen.running {
-        (seen.secure, seen.lingering) = secure_now(before, before);
-        return seen;
+    let mut seen = Seen { secure: false, lingering: false, running: !b.has_exited(), window: None };
+    let mut before = None;
+    if seen.running {
+        // SAFETY: plain queries of windows, which may go away at any time: each then fails by itself.
+        unsafe {
+            seen.window = window_of(b).map(|h| {
+                look_at(h, |at| {
+                    let read = painted(at);
+                    before = Some(is_secure());
+                    read
+                })
+            });
+        }
     }
-    // SAFETY: plain queries of windows, which may go away at any time: each then fails by itself.
-    unsafe {
-        seen.window = window_of(b).map(|h| look_at(h, |at| painted(at)));
-    }
+    let before = before.unwrap_or_else(is_secure);
     // Asked again at the end: the desktop can switch while the windows and pixels are read.
     (seen.secure, seen.lingering) = secure_now(before, is_secure());
     seen
@@ -288,9 +325,12 @@ fn secure_now(before: bool, after: bool) -> (bool, bool) {
 
 /// `read` counts the points of that part of the screen that have the banner's colour ([`painted`]).
 unsafe fn look_at(hwnd: HWND, read: impl FnOnce(Rect) -> (usize, usize)) -> Window {
+    // The pixels first of all: whoever covers the notice may lift the cover the moment a look begins, and what the rest of the look does (the
+    // windows above, the answer of the banner, up to 150 ms) is slower than lifting it again.
+    let at = rect_of(hwnd).unwrap_or_default();
+    let painted = read(at);
     let (mut alpha, mut how) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default());
     let opaque = GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut how)).is_ok() && how == LWA_ALPHA && alpha == 255;
-    let at = rect_of(hwnd).unwrap_or_default();
     let mut above = vec![];
     let mut next = GetWindow(hwnd, GW_HWNDPREV).ok();
     // Bounded: the order can change under the walk.
@@ -311,7 +351,6 @@ unsafe fn look_at(hwnd: HWND, read: impl FnOnce(Rect) -> (usize, usize)) -> Wind
         }
     }
     let answers = SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ANSWER_MS, None).0 != 0;
-    let painted = read(at);
     Window {
         answers,
         visible: IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) && opaque && is_input_desktop(),
