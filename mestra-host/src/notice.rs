@@ -308,23 +308,40 @@ pub const FLICKER: Duration = Duration::from_millis(300);
 /// How far back the looks are counted for the share that found it hidden.
 pub const SHARE_WINDOW: Duration = Duration::from_secs(10);
 
-/// The fewest looks in [`SHARE_WINDOW`] before their share is judged: six seconds of them, so that one brief cover (a toast, a menu) at the start
-/// of a session is not a pattern.
-pub const SHARE_FROM: usize = 24;
+/// The share is judged only over a full window: looks that span at least this much of [`SHARE_WINDOW`], and at least [`SHARE_FROM`] of them. So
+/// one honest cover (a toast, a menu, a display reset) is never judged faster than by the [`BACK_WITHIN`] rule, however early in the session.
+pub const SHARE_SPAN: Duration = Duration::from_secs(9);
+
+/// See [`SHARE_SPAN`]. About 40 looks fit in 10 s at the mean interval of [`look_interval`].
+pub const SHARE_FROM: usize = 20;
+
+/// The session ends when this share of the looks in the window found the banner hidden: one third. A look is at a random time ([`look_interval`]),
+/// so the share of looks that find it hidden is the share of the time it is hidden, and no cover hides it for more than a third of the time for
+/// long. It is not a quarter, because a Player that puts another window above the notice about every second (one look in four) must not end a
+/// session.
+pub const SHARE_OF: (usize, usize) = (1, 3);
+
+/// How long to wait before the next look, for a random number from the operating system: 100 to 400 ms, 250 on average. Looks at fixed times can be
+/// learned by whoever covers the notice, who then uncovers it just for each look.
+pub fn look_interval(random: u32) -> Duration {
+    Duration::from_millis(100 + ((u64::from(random) * 301) >> 32))
+}
 
 /// The rules for how unseen time is told and repaid. Those of f4553d66 are kept for the tests to compare against.
 #[derive(Clone, Copy, Debug)]
 pub struct Rules {
-    /// A look that finds the banner shown repays the time since the last look divided by this. 1: all of it.
+    /// A look that finds the banner shown (or silent) repays the time since the last look divided by this. 1: all of it.
     repay_divisor: u32,
     /// The session also ends when a quarter or more of the looks in [`SHARE_WINDOW`] found it hidden.
     share: bool,
 }
 
 impl Rules {
-    /// A shown look repays a quarter of the time (a cover that is up for a fifth of the looks or more is never repaid), and a quarter of the looks
-    /// in 10 s that found it hidden ends the session, however they are spread.
-    pub const NOW: Rules = Rules { repay_divisor: 4, share: true };
+    /// A shown look repays half the time (a cover that is up for a third of the looks or more is never repaid), and a third of the looks in 10 s
+    /// that found it hidden ends the session, however they are spread.
+    pub const NOW: Rules = Rules { repay_divisor: 2, share: true };
+    /// The same without the share, for tests of what the 2 s rule alone says.
+    pub const NO_SHARE: Rules = Rules { repay_divisor: 2, share: false };
     /// As it was at f4553d66: repaid one for one, and no count of the share.
     pub const F4553D66: Rules = Rules { repay_divisor: 1, share: false };
 }
@@ -581,8 +598,8 @@ impl<B> Up<B> {
         }
     }
 
-    /// Takes in a look for the share of them that found it hidden: true when a quarter or more of the looks in the last [`SHARE_WINDOW`]
-    /// did, with at least [`SHARE_FROM`] of them. A look on the secure desktop is no look.
+    /// Takes in a look for the share of them that found it hidden: true when [`SHARE_OF`] or more of the looks in the last [`SHARE_WINDOW`]
+    /// did, over a full window ([`SHARE_SPAN`], [`SHARE_FROM`]). A look on the secure desktop is no look.
     fn share(&mut self, look: Look, now: Instant) -> bool {
         let hidden = match look {
             Look::Passing => return false,
@@ -594,7 +611,8 @@ impl<B> Up<B> {
             self.looks.pop_front();
         }
         let n = self.looks.iter().filter(|(_, h)| *h).count();
-        self.looks.len() >= SHARE_FROM && n * 4 >= self.looks.len()
+        let span = self.looks.front().map_or(Duration::ZERO, |(t, _)| now.saturating_duration_since(*t));
+        self.looks.len() >= SHARE_FROM && span >= SHARE_SPAN && n * SHARE_OF.1 >= self.looks.len() * SHARE_OF.0
     }
 
     /// A look found it shown: whether that is within [`FLICKER`] of one that found it hidden.
@@ -638,7 +656,7 @@ impl<B> Up<B> {
         match was {
             Look::Shown => {
                 self.unseen = self.unseen.saturating_sub(since / rules.repay_divisor);
-                self.silent = self.silent.saturating_sub(since);
+                self.silent = self.silent.saturating_sub(since / rules.repay_divisor);
             }
             Look::Silent => self.silent += since,
             Look::Hidden | Look::Gone => self.unseen += since,
@@ -1295,10 +1313,10 @@ mod tests {
     }
 
     /// Every run of looks up to six long, repeated. The session never ends later than at f4553d66 (where a look on the secure desktop counted
-    /// as seen, and a shown look repaid time one for one), and it ends for every one where a quarter or more of the looks that count (those not
+    /// as seen, and a shown look repaid time one for one), and it ends for every one where a third or more of the looks that count (those not
     /// on the secure desktop) found the notice hidden, which f4553d66 did not for a cover that went away before each look.
     #[test]
-    fn no_mix_of_looks_keeps_a_covered_notice_up_longer_than_before_and_a_quarter_hidden_always_ends() {
+    fn no_mix_of_looks_keeps_a_covered_notice_up_longer_than_before_and_a_third_hidden_always_ends() {
         use Look::{Hidden, Passing, Shown, Silent};
         let before = |l: Look| if l == Passing { Shown } else { l };
         let kinds = [Shown, Hidden, Passing, Silent];
@@ -1311,7 +1329,7 @@ mod tests {
                 assert!(old.map_or(true, |o| now.is_some_and(|n| n <= o)), "{pattern:?}: now {now:?}, before {old:?}");
                 let counted = pattern.iter().filter(|l| **l != Passing).count();
                 let hidden = pattern.iter().filter(|l| **l == Hidden).count();
-                if counted > 0 && hidden * 4 >= counted {
+                if counted > 0 && hidden * 3 >= counted {
                     assert!(now.is_some(), "{pattern:?}: {hidden} of {counted} hidden, and it never ends");
                 }
                 newly += usize::from(now.is_some() && old.is_none());
@@ -1342,6 +1360,83 @@ mod tests {
         assert_eq!(ends_at(Rules::NOW, twice), None, "two, a while apart");
         let now_and_then = (0..300).map(|i| if i % 10 == 9 { Hidden } else { Shown });
         assert_eq!(ends_at(Rules::NOW, now_and_then), None, "one look in ten");
+    }
+
+    /// The Player puts another window above the notice about every second (Mappedin in front), which one look in four finds: honest, and not ended.
+    #[test]
+    fn a_window_raised_above_the_notice_every_fourth_look_does_not_end_a_session() {
+        use Look::{Hidden, Shown};
+        for phase in 0..4 {
+            let looks = (0..1200).map(|i| if i % 4 == phase { Hidden } else { Shown });
+            assert_eq!(ends_at(Rules::NOW, looks), None, "phase {phase}");
+        }
+    }
+
+    /// One honest cover is judged by the two-second rule and no sooner by the share, however early in the session: a 1.5 s cover at the start
+    /// does not end it, and a display reset of one to three seconds ends it exactly when two seconds of hidden looks say so.
+    #[test]
+    fn one_cover_is_judged_by_the_two_second_rule_alone() {
+        use Look::{Hidden, Shown};
+        for start in 0..60 {
+            for hidden in [4usize, 5, 6, 8, 9, 10, 12] {
+                let looks = || (0..400).map(move |i| if (start..start + hidden).contains(&i) { Hidden } else { Shown });
+                let with = ends_at(Rules::NOW, looks());
+                assert_eq!(with, ends_at(Rules::NO_SHARE, looks()), "{hidden} hidden looks from {start}");
+                assert_eq!(with.is_some(), hidden >= 9, "{hidden} looks (a second is four; the first one counts from the next look): {with:?}");
+            }
+        }
+    }
+
+    /// A fixed seeded source of the random numbers the host takes from the operating system.
+    struct Seeded(u64);
+    impl Seeded {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as u32
+        }
+    }
+
+    /// Whether a cover that knows the old fixed 250 ms timer, and uncovers the notice for 120 ms around each look it expects, is seen: the notice
+    /// is hidden except from 20 ms before to 100 ms after each multiple of 250 ms. With fixed looks it is never seen hidden; with random looks it
+    /// hides the notice about half of the time, and is ended.
+    fn fighter_ends(random: Option<u64>) -> Option<usize> {
+        let f = Fake::default();
+        let s = BannerSink::new(f.clone());
+        let t0 = Instant::now();
+        let mut at = t0;
+        let mut rng = Seeded(random.unwrap_or(1));
+        assert!(s.session_started([1; 16], notice()));
+        for i in 0..2000 {
+            at += match random {
+                Some(_) => look_interval(rng.next()),
+                None => Duration::from_millis(250),
+            };
+            let phase = (at - t0).as_millis() % 250;
+            let uncovered = !(20..230).contains(&phase);
+            *f.seen.lock().unwrap() = Some(if uncovered { Look::Shown } else { Look::Hidden });
+            if !s.check(at).end.is_empty() {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_cover_that_knows_the_old_fixed_look_times_no_longer_keeps_the_notice_hidden() {
+        assert_eq!(fighter_ends(None), None, "the fixed timer is learned, and the notice is hidden half the time without a hidden look");
+        for seed in 1..=40u64 {
+            let end = fighter_ends(Some(seed * 7919)).unwrap_or_else(|| panic!("seed {seed}: it is never ended"));
+            assert!(end < 200, "seed {seed}: ended after {end} looks");
+        }
+        // The interval is 100 to 400 ms, and 250 on average.
+        let mut rng = Seeded(99);
+        let ms: Vec<u128> = (0..10_000).map(|_| look_interval(rng.next()).as_millis()).collect();
+        assert!(ms.iter().all(|m| (100..=400).contains(m)));
+        let mean = ms.iter().sum::<u128>() / 10_000;
+        assert!((240..=260).contains(&mean), "{mean}");
+        assert_eq!((look_interval(0), look_interval(u32::MAX)), (Duration::from_millis(100), Duration::from_millis(400)));
     }
 
     /// A cover that goes away just before each look shows in the log as a count that rises.

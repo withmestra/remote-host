@@ -186,3 +186,10 @@ fn the_licence_file_names_the_version_that_is_built() {
     let version = include_str!("../../rustdesk/Cargo.toml").lines().find_map(|l| l.strip_prefix("version = \"")).unwrap().trim_end_matches('"');
     assert!(include_str!("../../rustdesk/THIRD-PARTY-LICENCES.txt").contains(&format!("mestra-remote {version}  --")), "{version}");
 }
+
+#[test]
+fn the_looks_are_at_random_times_from_the_operating_system() {
+    let m = include_str!("../../rustdesk/src/mestra/mod.rs");
+    assert!(has(m, "mestra_host::notice::look_interval(random)") && has(m, "hbb_common::rand::rngs::OsRng.next_u32()"));
+    assert!(!has(&body(m, "pub fn watch_sessions()"), "from_millis(250)"), "no fixed interval between looks");
+}

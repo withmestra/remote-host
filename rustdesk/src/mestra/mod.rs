@@ -297,7 +297,12 @@ pub fn watch_sessions() {
         let mut alone = Alone::new(std::time::Duration::from_secs(kept));
         let mut kept_min = kept / 60;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            // At a random time, from the operating system's source: a cover that learned when the looks come would uncover the notice just for each.
+            let random = {
+                use hbb_common::rand::RngCore as _;
+                hbb_common::rand::rngs::OsRng.next_u32()
+            };
+            std::thread::sleep(mestra_host::notice::look_interval(random));
             let notices = sink().check(Instant::now());
             for (id, first) in notices.pressed {
                 if first {
