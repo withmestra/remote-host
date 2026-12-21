@@ -2873,7 +2873,7 @@ impl Connection<'_> {
 
     /// Mestra Remote: the only way in. A valid unexpired single-use ticket for this screen id, carried as the raw bytes of
     /// `LoginRequest.password`, over a secured stream; nothing else (no password, remembered session, trusted device,
-    /// click-to-approve or address-book token). Every refusal sends the same text and fails closed.
+    /// click-to-approve or address-book token). Every refusal fails closed and sends `Access refused: <reason>` (`mestra_host::login::why`).
     async fn mestra_admit(&mut self, lr: &LoginRequest) -> bool {
         use mestra_ticket::SessionKind;
         let kind = match &lr.union {
@@ -2885,7 +2885,7 @@ impl Connection<'_> {
             // The union is non-exhaustive: a kind this build does not know has no ticket kind, so it is refused.
             Some(_) => {
                 log::warn!("mestra remote: login refused: unknown session kind");
-                self.send_login_error(crate::mestra::REFUSED).await;
+                self.send_login_error(mestra_host::login::refusal_text(mestra_host::login::why::INVALID)).await;
                 sleep(1.).await;
                 return false;
             }
@@ -2895,8 +2895,8 @@ impl Connection<'_> {
         let secured = self.stream.is_secured();
         match crate::mestra::login(&lr.username, &lr.password, kind, secured) {
             Err(why) => {
-                log::warn!("mestra remote: login refused: {}", why);
-                self.send_login_error(crate::mestra::REFUSED).await;
+                log::warn!("mestra remote: login refused: {}", why.log);
+                self.send_login_error(why.client_message()).await;
                 sleep(1.).await;
                 false
             }
@@ -2920,7 +2920,15 @@ impl Connection<'_> {
                 self.mestra_notice = shown && wanted;
                 if !shown || crate::mestra::is_held() || crate::mestra::signal::closed(self.inner.id()).is_some() {
                     log::warn!("mestra remote: login refused: notice shown: {shown}, or ended while starting");
-                    self.send_login_error(crate::mestra::REFUSED).await;
+                    // Held and ended are told as they are; a notice that would not show is most often a PC nobody is signed in at.
+                    let reason = if !shown {
+                        crate::mestra::no_screen_reason(mestra_host::login::why::NONOTICE)
+                    } else if crate::mestra::is_held() {
+                        mestra_host::login::why::HOLD
+                    } else {
+                        mestra_host::login::why::ENDED
+                    };
+                    self.send_login_error(mestra_host::login::refusal_text(reason)).await;
                     sleep(1.).await;
                     return false;
                 }
