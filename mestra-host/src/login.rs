@@ -1,7 +1,7 @@
 //! The host's one decision about a `LoginRequest`. Stock RustDesk accepts a temporary password, a permanent password, a
 //! remembered session, a trusted device or a click on the connection window; this accepts exactly one thing, a valid
-//! unexpired single-use Mestra ticket for this screen. Every other outcome is a refusal, and every refusal looks the same
-//! to the viewer ([`Refusal::client_message`]).
+//! unexpired single-use Mestra ticket for this screen. Every other outcome is a refusal, and the viewer is told one
+//! word of why ([`Refusal::client_message`], [`why`]), never more than a stranger could use.
 //!
 //! Order: the cheap checks that cannot burn a ticket first (secure stream, screen id, session kind, password shape), then
 //! [`mestra_ticket::Verifier::admit`], which burns the nonce only after everything else passed.
@@ -37,10 +37,83 @@ pub enum Refusal {
     Ticket(AdmitError),
 }
 
+/// The text every refusal starts with. A host before reasons sent exactly this and nothing more.
+pub const REFUSED: &str = "Access refused";
+
+/// Why a login was refused, as the viewer is told: one lower-case word after `Access refused: `. The set is small and stable; a viewer shows
+/// plain words for each and a catch-all for a word it does not know, and an old host sends none. Only reasons that say nothing a stranger
+/// could use are given: a ticket that is not Mestra's, the wrong shape or the wrong kind is always `invalid`.
+pub mod why {
+    /// The ticket was valid and has been used already (each opens one session).
+    pub const USED: &str = "used";
+    /// The ticket's time is over.
+    pub const EXPIRED: &str = "expired";
+    /// The ticket is not valid yet: this PC's clock is behind, or the link was made ahead of time.
+    pub const CLOCK: &str = "clock";
+    /// The ticket (or the id dialled) is for another screen.
+    pub const SCREEN: &str = "screen";
+    /// Not a ticket this host accepts: wrong shape, signature or kind, a stock password, an unsecured stream.
+    pub const INVALID: &str = "invalid";
+    /// The screen is on hold (Mestra's kill switch), has no record yet, or is waiting out a lost record.
+    pub const HOLD: &str = "hold";
+    /// Too many tickets are waiting to be used on this screen.
+    pub const BUSY: &str = "busy";
+    /// Nobody is signed in at the PC, so there is no desktop to show and no Player to run the session.
+    pub const NOUSER: &str = "nouser";
+    /// Someone is signed in but the Mestra Player is not answering, so the session could not be ended or watched.
+    pub const NOPLAYER: &str = "noplayer";
+    /// The on-screen notice that must show for the session could not be shown.
+    pub const NONOTICE: &str = "nonotice";
+    /// The session was ended while it was starting.
+    pub const ENDED: &str = "ended";
+
+    pub const ALL: [&str; 11] = [USED, EXPIRED, CLOCK, SCREEN, INVALID, HOLD, BUSY, NOUSER, NOPLAYER, NONOTICE, ENDED];
+}
+
+/// The text sent to the viewer for `reason`: `Access refused: <reason>`.
+pub fn refusal_text(reason: &str) -> String {
+    format!("{REFUSED}: {reason}")
+}
+
+/// A refusal with the words for the log and the reason for the viewer.
+#[derive(Debug)]
+pub struct Declined {
+    pub log: String,
+    pub reason: &'static str,
+}
+
+impl Declined {
+    pub fn new(reason: &'static str, log: impl Into<String>) -> Self {
+        Self { log: log.into(), reason }
+    }
+
+    pub fn client_message(&self) -> String {
+        refusal_text(self.reason)
+    }
+}
+
 impl Refusal {
-    /// The only text the viewer ever gets.
-    pub fn client_message(&self) -> &'static str {
-        "Access refused"
+    /// The reason the viewer is told (see [`why`]).
+    pub fn reason(&self) -> &'static str {
+        use mestra_ticket::{NonceError, TicketError};
+        match self {
+            Self::Held => why::HOLD,
+            Self::WrongId => why::SCREEN,
+            Self::Insecure | Self::EmptyPassword | Self::StockCredential => why::INVALID,
+            Self::Ticket(AdmitError::Ticket(TicketError::Expired)) => why::EXPIRED,
+            Self::Ticket(AdmitError::Ticket(TicketError::NotYet)) => why::CLOCK,
+            Self::Ticket(AdmitError::Ticket(TicketError::Screen)) => why::SCREEN,
+            Self::Ticket(AdmitError::Ticket(_)) | Self::Ticket(AdmitError::TooLong) | Self::Ticket(AdmitError::Denied(_)) => why::INVALID,
+            Self::Ticket(AdmitError::Nonce(NonceError::Replayed)) => why::USED,
+            Self::Ticket(AdmitError::Nonce(NonceError::Full)) => why::BUSY,
+            Self::Ticket(AdmitError::Nonce(NonceError::Quarantined)) => why::HOLD,
+            Self::Ticket(AdmitError::Nonce(NonceError::Io(_))) => why::HOLD,
+        }
+    }
+
+    /// What the viewer gets: `Access refused: <reason>`.
+    pub fn client_message(&self) -> String {
+        refusal_text(self.reason())
     }
 }
 

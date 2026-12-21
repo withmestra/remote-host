@@ -8,7 +8,7 @@ use hbb_common::{bail, ResultType};
 use mestra_host::config::{self, HostConfig};
 use mestra_host::control::{self, Details, Host};
 use mestra_host::hostkey;
-use mestra_host::login::{Admission, Gate, LoginInput};
+use mestra_host::login::{why, Admission, Declined, Gate, LoginInput};
 use mestra_host::notice::{NoNotice, Notice, NoticeSink};
 use mestra_host::sessions;
 use mestra_host::state::{self, StateFacts, Verdict};
@@ -216,20 +216,33 @@ pub fn hide_notice(session_id: [u8; 16]) {
     sink().session_ended(session_id);
 }
 
-/// The only way a session is admitted. `Err` carries the reason for the log only; the viewer gets one generic message.
+/// The reason for a screen that cannot run a session: with nobody signed in at the PC there is no desktop to show and no Player, so say
+/// that; otherwise `else_`. `--server` runs in the console session, so it can tell (the logon screen has no user).
+pub fn no_screen_reason(else_: &'static str) -> &'static str {
+    if crate::platform::is_prelogin() {
+        why::NOUSER
+    } else {
+        else_
+    }
+}
+
+/// The only way a session is admitted. `Err` carries the words for the log and the reason the viewer is told (`mestra_host::login::why`).
 pub fn login(
     username: &str,
     password: &[u8],
     kind: SessionKind,
     stream_secured: bool,
-) -> Result<Admission, String> {
+) -> Result<Admission, Declined> {
     if !WATCH.lock().unwrap().fresh(Instant::now()) {
-        return Err("the Player was not heard just now, so nobody could end the session".to_owned());
+        return Err(Declined::new(
+            no_screen_reason(why::NOPLAYER),
+            "the Player was not heard just now, so nobody could end the session",
+        ));
     }
     let (now, skew) = now_and_skew();
     let mut guard = GATE.lock().unwrap();
     let Some(gate) = guard.as_mut() else {
-        return Err("host not configured".to_owned());
+        return Err(Declined::new(why::HOLD, "host not configured"));
     };
     let adm = gate
         .login(&LoginInput {
@@ -240,10 +253,13 @@ pub fn login(
             now,
             skew,
         })
-        .map_err(|r| format!("{r:?}"))?;
+        .map_err(|r| Declined::new(r.reason(), format!("{r:?}")))?;
     // A session whose config or ticket asks for the notice never runs unannounced.
     if adm.notice.is_some() && !notice_available() {
-        return Err("notice required but no notice window is available".to_owned());
+        return Err(Declined::new(
+            no_screen_reason(why::NONOTICE),
+            "notice required but no notice window is available",
+        ));
     }
     Ok(adm)
 }
@@ -374,8 +390,6 @@ fn turn_off() {
 /// The service's name (deploy/install-mestra-remote.ps1).
 #[cfg(windows)]
 const SERVICE: &str = "MestraRemote";
-
-pub const REFUSED: &str = "Access refused";
 
 /// `mestra-build-commit=<40 hex digits or "uncommitted">`, in one piece in the exe: Mestra's build script looks for it there.
 #[used]

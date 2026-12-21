@@ -227,14 +227,52 @@ fn passwords_and_stock_credentials_never_get_in() {
 }
 
 #[test]
-fn every_refusal_says_the_same_thing_to_the_viewer() {
+fn a_refusal_that_says_nothing_to_a_stranger_says_invalid() {
     let r = [
         Refusal::Insecure,
-        Refusal::WrongId,
         Refusal::EmptyPassword,
         Refusal::StockCredential,
+        Refusal::Ticket(AdmitError::Ticket(TicketError::Signature)),
+        Refusal::Ticket(AdmitError::Ticket(TicketError::Malformed)),
+        Refusal::Ticket(AdmitError::TooLong),
+        Refusal::Ticket(AdmitError::Denied(Denied::NotPermitted)),
+        Refusal::Ticket(AdmitError::Denied(Denied::KindDisabled)),
     ];
-    assert!(r.iter().all(|r| r.client_message() == "Access refused"));
+    assert!(r.iter().all(|r| r.client_message() == "Access refused: invalid"));
+}
+
+#[test]
+fn each_refusal_tells_the_viewer_why() {
+    use mestra_ticket::NonceError;
+    let t = |e| Refusal::Ticket(e);
+    let cases = [
+        (Refusal::Held, "hold"),
+        (Refusal::WrongId, "screen"),
+        (t(AdmitError::Ticket(TicketError::Screen)), "screen"),
+        (t(AdmitError::Ticket(TicketError::Expired)), "expired"),
+        (t(AdmitError::Ticket(TicketError::NotYet)), "clock"),
+        (t(AdmitError::Nonce(NonceError::Replayed)), "used"),
+        (t(AdmitError::Nonce(NonceError::Full)), "busy"),
+        (t(AdmitError::Nonce(NonceError::Quarantined)), "hold"),
+    ];
+    for (r, w) in cases {
+        assert_eq!(r.reason(), w, "{r:?}");
+        assert_eq!(r.client_message(), format!("Access refused: {w}"));
+        assert!(crate::login::why::ALL.contains(&w));
+    }
+}
+
+#[test]
+fn the_reasons_are_one_lower_case_word_each_and_the_text_still_says_refused() {
+    use crate::login::{refusal_text, why, Declined};
+    let mut seen = std::collections::HashSet::new();
+    for w in why::ALL {
+        assert!(w.chars().all(|c| c.is_ascii_lowercase()), "{w}");
+        assert!(seen.insert(w), "{w} twice");
+        // An old viewer looks for "refused" in the text and nothing else.
+        assert!(refusal_text(w).starts_with("Access refused: ") && refusal_text(w).contains("refused"));
+    }
+    assert_eq!(Declined::new(why::NOUSER, "log").client_message(), "Access refused: nouser");
 }
 
 #[test]
