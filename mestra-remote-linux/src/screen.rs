@@ -10,7 +10,7 @@ use std::sync::Arc;
 pub trait InputSink: Send + Sync {
     /// `width` and `height` are the output's size in pixels, for the absolute position.
     fn play(&self, e: Event, width: u32, height: u32);
-    /// Takes the virtual devices away, which frees every key and button still down.
+    /// Takes the virtual devices away. The session has released what it held ([`crate::input::Keys::release_all`]).
     fn reset(&self);
 }
 

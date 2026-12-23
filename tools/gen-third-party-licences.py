@@ -176,7 +176,7 @@ for lib in sorted(links):
             t = m.group(0) if m and "Licensed under" in m.group(0) else missing.append(f"the notice in {f}") or ""
         texts.append(f"--- {f} ---\n{t}")
     add(f"{title}  --  linked as {lib}", texts)
-add("The Rust standard library 1.75.0, used under the MIT licence", [read(os.path.join(native, "rust-std", "copyright"), "Rust's licence")])
+add(f"The Rust standard library {'1.85' if LINUX else '1.75.0'}, used under the MIT licence", [read(os.path.join(native, "rust-std", "copyright"), "Rust's licence")])
 
 if missing:
     sys.exit("gen-third-party-licences: nothing written; NOT INCLUDED:\n  " + "\n  ".join(missing))

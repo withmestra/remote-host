@@ -258,3 +258,47 @@ fn new_words_on_the_band_ask_for_a_picture() {
     r.sink.describe(SESSION, Who { name: "Grace".into(), org: String::new(), note: String::new() }, 300);
     assert!(r.hub.take_fresh());
 }
+
+/// The time on the band moves on with the session, and neither picture of the change is taken for a band that is not there.
+#[test]
+fn the_time_on_the_band_moves_on() {
+    let clock = Arc::new(Manual(std::sync::Mutex::new(Instant::now())));
+    let r = Rig::with_hub(Arc::new(Hub::with_clock(clock.clone())));
+    assert!(r.start());
+    let first = r.screen.compose(0);
+    let t0 = Instant::now();
+    *clock.0.lock().unwrap() += Duration::from_secs(61);
+    r.hub.publish(640, 360, 640 * 4, first.clone()); // taken before the new words are drawn
+    let look = |ms: u64| {
+        let c = r.sink.check(t0 + Duration::from_millis(ms));
+        assert!(c.end.is_empty() && c.restart.is_empty());
+    };
+    look(300);
+    assert_ne!(first, r.screen.compose(0), "a minute on, the band says so");
+    assert!(r.hub.take_fresh(), "and is looked for in a new picture");
+    r.snap();
+    for i in 2..14 {
+        look(300 * i);
+    }
+}
+
+/// Two sessions on a narrow screen: the bands lie in one place, and the words of the newer one are not the older session's band going missing.
+#[test]
+fn a_session_under_the_band_of_another_goes_on() {
+    let screen = FakeScreen::new(768, 1366);
+    let hub = Arc::new(Hub::default());
+    let handle = screen.run(hub.clone(), 60);
+    let sink = BannerSink::new(LinuxLauncher::new(screen.clone(), hub.clone(), (768, 1366)));
+    let who = |name: &str, org: &str| Notice { who: Who { name: name.into(), org: org.into(), note: "Call the front desk about this".into() }, ..notice() };
+    assert!(sink.session_started(SESSION, who("Bartholomew Featherstone", "Northern Operations")));
+    assert!(sink.session_started([8; 16], who("Al", "")));
+    let seq = hub.seq();
+    hub.wait_newer(seq + 1, Duration::from_secs(5)).expect("a picture of both");
+    let t0 = Instant::now();
+    for i in 0..12 {
+        let c = sink.check(t0 + Duration::from_millis(300 * i));
+        assert!(c.end.is_empty(), "ended at check {i}");
+    }
+    screen.stop();
+    handle.join().unwrap();
+}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! A headless cage and a stand-in for the Player, for the tests that need a compositor. Mirrors `player/presentc/testwl.h`: cage runs
+//! A headless cage and a stand-in for the Player, for the tests that need a compositor. cage runs
 //! with wlroots' headless backend and the pixman renderer, its socket is named by the file its child writes, and it dies with the
 //! test (its child waits on a pipe whose only write end is ours).
 #![cfg(target_os = "linux")]

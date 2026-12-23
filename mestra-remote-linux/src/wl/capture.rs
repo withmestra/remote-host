@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Screen capture: `zwlr_screencopy_manager_v1` into a `wl_shm` buffer, as the Player's own `presentc/shot.c` does for still pictures,
+//! Screen capture: `zwlr_screencopy_manager_v1` into a `wl_shm` buffer,
 //! here in a loop. The picture is the composed output, the same pixels the screen shows, which is what the notice check relies on.
 //! `copy_with_damage` waits for something to change, so a still screen costs nothing; after [`QUIET`] with no change a plain `copy`
 //! takes a picture anyway, so the notice check always has a recent one. One picture is taken at the start, for the screen's size, and then

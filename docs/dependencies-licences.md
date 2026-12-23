@@ -58,8 +58,8 @@ standard library is listed too. Windows' own libraries and Microsoft's C runtime
 
 ## The Linux host (`mestra-remote-linux`, 17 Dec)
 
-Its own graph, `cargo metadata --filter-platform x86_64-unknown-linux-gnu --features gst,lab` from `mestra-remote-linux/`: 161 packages, of which
-four are ours (`mestra-remote-linux`, `mestra-host`, `mestra-ticket`: AGPL-3.0-only; `mestra-h264`: AGPL-3.0-or-later). The other 157 declare
+Its own graph, `cargo metadata --filter-platform x86_64-unknown-linux-gnu --features gst,lab` from `mestra-remote-linux/`: 164 packages, of which
+four are ours (`mestra-remote-linux`, `mestra-host`, `mestra-ticket`: AGPL-3.0-only; `mestra-h264`: AGPL-3.0-or-later). The other 160 declare
 MIT, Apache-2.0, BSD-2/3, ISC, Zlib, Unicode-3.0 or Unlicense, alone or in combination: no GPL, LGPL, MPL or unlicensed crate. `font8x8` (MIT) draws
 the notice band; `evdev` and the other RustDesk Linux crates listed above are not used (input is Wayland's virtual pointer and keyboard).
 It carries no codec: with `--features gst` it links the GStreamer libraries (LGPL, dynamic) and libvpx (BSD-3-Clause, through GStreamer's `vp9enc`)

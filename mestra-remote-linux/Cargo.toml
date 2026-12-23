@@ -2,7 +2,7 @@
 name = "mestra-remote-linux"
 version = "0.1.0"
 edition = "2021"
-# Debian trixie's rustc, which the Linux player image builds this with (mestra, player/image/mkosi.build.chroot).
+# Debian trixie's rustc, which the Linux player image builds this with.
 rust-version = "1.85"
 license = "AGPL-3.0-only"
 description = "Mestra Remote host for the Linux Player: Wayland screencopy and virtual input under cage, VP9, the same ticket login and notice as the Windows host"

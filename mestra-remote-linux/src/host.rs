@@ -49,6 +49,7 @@ pub struct Host {
     /// What the relay keeps this host's registration by.
     pub reg_uuid: [u8; 16],
     pub commit: String,
+    key: VerifyingKey,
     gate: Mutex<Gate<FileNonceStore>>,
     registry: Mutex<Registry>,
     pacers: Mutex<HashMap<i32, Pacer>>,
@@ -149,6 +150,7 @@ impl Host {
             identity,
             reg_uuid,
             commit: mestra_host::commit::reported(commit).to_owned(),
+            key,
             gate: Mutex::new(gate),
             registry: Mutex::default(),
             pacers: Mutex::default(),
@@ -211,6 +213,14 @@ impl Host {
             return Err(Declined::new(why::NONOTICE, "the notice is required and this screen cannot show it"));
         }
         let (now, skew) = self.now_and_skew();
+        // A good ticket to control a screen that someone else is controlling is not spent: it still works once they have gone.
+        if !self.is_held() && stream_secured && self.controller.lock().unwrap().is_some() {
+            let ticket = mestra_ticket::parse_password(password).and_then(|t| mestra_ticket::verify_at(&self.key, t));
+            let good = |t: &mestra_ticket::Ticket| t.screen_id == self.cfg.screen_id && now + skew >= t.not_before && now - skew < t.expires;
+            if ticket.is_ok_and(|t| good(&t) && t.perms.has(mestra_ticket::Perms::CONTROL)) {
+                return Err(Declined::new(why::BUSY, "another session has the keyboard"));
+            }
+        }
         let adm = self.gate.lock().unwrap().login(&LoginInput { username, password, kind, stream_secured, now, skew }).map_err(|r| Declined::new(r.reason(), format!("{r:?}")))?;
         if adm.notice.is_some() && !self.notice.available() {
             return Err(Declined::new(why::NONOTICE, "notice required but no notice is available"));

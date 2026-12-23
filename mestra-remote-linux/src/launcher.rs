@@ -7,6 +7,7 @@ use crate::band::{self, Band};
 use crate::frame::Hub;
 use crate::screen::Overlay;
 use mestra_host::notice::{self, BannerLauncher, Look, Notice, NoticeMode};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,16 +24,26 @@ pub struct LinuxLauncher {
     hub: Arc<Hub>,
     /// The output's size, which the band is drawn for.
     size: (u32, u32),
+    live: Live,
 }
+
+/// The bands of the sessions that are open. They share one place, so a newer one covers an older, and any of them says someone is connected.
+type Live = Arc<Mutex<HashMap<u64, Arc<Band>>>>;
 
 pub struct Banner {
     id: u64,
     overlay: Arc<dyn Overlay>,
+    live: Live,
     state: Mutex<State>,
 }
 
 struct State {
+    /// What the band says; nothing once its session has ended.
+    notice: Option<Notice>,
+    detail: String,
     band: Arc<Band>,
+    /// The band before the minute changed, until the new one has been seen: a picture may still show it.
+    before: Option<Arc<Band>>,
     /// The pictures numbered above this one were taken after the band last changed.
     after_seq: u64,
     /// What the last picture newer than that showed: until a newer one comes, this still stands. Not "Shown" whatever it was.
@@ -41,23 +52,33 @@ struct State {
 
 impl Drop for Banner {
     fn drop(&mut self) {
+        self.live.lock().unwrap().remove(&self.id);
         self.overlay.hide(self.id);
     }
 }
 
 impl LinuxLauncher {
     pub fn new(overlay: Arc<dyn Overlay>, hub: Arc<Hub>, size: (u32, u32)) -> Self {
-        Self { overlay, hub, size }
+        Self { overlay, hub, size, live: Live::default() }
+    }
+
+    /// The picture shows the band of another open session in the same place.
+    fn under_another(&self, id: u64, f: &crate::frame::Frame) -> bool {
+        self.live.lock().unwrap().iter().any(|(other, band)| *other != id && band::shown(f, band, 0, 0))
     }
 
     fn seq(&self) -> u64 {
         self.hub.latest().map_or(0, |f| f.seq)
     }
 
-    fn drawn(&self, n: &Notice) -> Arc<Band> {
+    fn state(&self, n: &Notice, now: Instant, after_seq: u64) -> State {
+        State { notice: Some(n.clone()), detail: band::detail(n, now), band: self.drawn(n, now), before: None, after_seq, last: Look::Shown }
+    }
+
+    fn drawn(&self, n: &Notice, now: Instant) -> Arc<Band> {
         // Cage gives a layer surface no pointer or touch, so there is no "End now" on Linux: the band is the notice-only one.
         let n = Notice { mode: NoticeMode::NoticeOnly, ..n.clone() };
-        Arc::new(band::render(self.size.0, self.size.1, &n, Instant::now()))
+        Arc::new(band::render(self.size.0, self.size.1, &n, now))
     }
 }
 
@@ -66,11 +87,12 @@ impl BannerLauncher for LinuxLauncher {
 
     /// Returns when the band is in a captured picture, or `None`, with nothing left on the screen.
     fn launch(&self, n: &Notice) -> Option<Banner> {
-        let band = self.drawn(n);
         let before = self.seq();
+        let state = self.state(n, self.hub.now(), before);
+        let band = state.band.clone();
         let id = self.overlay.show(band.clone())?;
         self.hub.ask_fresh();
-        let banner = Banner { id, overlay: self.overlay.clone(), state: Mutex::new(State { band: band.clone(), after_seq: before, last: Look::Shown }) };
+        let banner = Banner { id, overlay: self.overlay.clone(), live: self.live.clone(), state: Mutex::new(state) };
         let until = Instant::now() + APPEAR_WITHIN;
         let mut seen = before;
         while Instant::now() < until {
@@ -82,6 +104,7 @@ impl BannerLauncher for LinuxLauncher {
             };
             seen = f.seq;
             if band::shown(&f, &band, 0, 0) {
+                self.live.lock().unwrap().insert(id, band);
                 return Some(banner);
             }
         }
@@ -89,9 +112,10 @@ impl BannerLauncher for LinuxLauncher {
     }
 
     fn say(&self, b: &Banner, n: &Notice) {
-        let band = self.drawn(n);
-        b.overlay.update(b.id, band.clone());
-        *b.state.lock().unwrap() = State { band, after_seq: self.seq(), last: Look::Shown };
+        let state = self.state(n, self.hub.now(), 0);
+        b.overlay.update(b.id, state.band.clone());
+        self.live.lock().unwrap().insert(b.id, state.band.clone());
+        *b.state.lock().unwrap() = State { after_seq: self.seq(), ..state };
         self.hub.ask_fresh(); // the new text is looked for in a picture taken after it, not after the next change of the screen
     }
 
@@ -100,6 +124,15 @@ impl BannerLauncher for LinuxLauncher {
             return Look::Gone;
         }
         let mut st = b.state.lock().unwrap();
+        let now = self.hub.now();
+        if let Some(n) = st.notice.clone().filter(|n| band::detail(n, now) != st.detail) {
+            // A minute on. The last look stands until a picture shows the new words or the old.
+            let next = State { before: Some(st.band.clone()), last: st.last, ..self.state(&n, now, st.after_seq) };
+            b.overlay.update(b.id, next.band.clone());
+            self.live.lock().unwrap().insert(b.id, next.band.clone());
+            *st = next;
+            self.hub.ask_fresh();
+        }
         let latest = self.hub.latest();
         let age = latest.as_ref().map(|f| self.hub.now().saturating_duration_since(f.at));
         if age.is_none_or(|a| a > QUIET) {
@@ -112,6 +145,9 @@ impl BannerLauncher for LinuxLauncher {
             Some(f) if f.seq <= st.after_seq => st.last,
             Some(f) => {
                 if band::shown(&f, &st.band, 0, 0) {
+                    st.before = None;
+                    Look::Shown
+                } else if st.before.as_ref().is_some_and(|old| band::shown(&f, old, 0, 0)) || self.under_another(b.id, &f) {
                     Look::Shown
                 } else {
                     Look::Hidden
@@ -147,7 +183,8 @@ impl BannerLauncher for LinuxLauncher {
         let band = band::render_ended(self.size.0, self.size.1, band::height_for(self.size.0, self.size.1), &notice::ENDED);
         let band = Arc::new(band);
         b.overlay.update(b.id, band.clone());
-        *b.state.lock().unwrap() = State { band, after_seq: self.seq(), last: Look::Shown };
+        self.live.lock().unwrap().remove(&b.id);
+        *b.state.lock().unwrap() = State { notice: None, detail: String::new(), before: None, band, after_seq: self.seq(), last: Look::Shown };
         self.hub.ask_fresh();
     }
 }

@@ -31120,7 +31120,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-The Rust standard library 1.75.0, used under the MIT licence
+The Rust standard library 1.85, used under the MIT licence
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

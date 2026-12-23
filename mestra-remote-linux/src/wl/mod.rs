@@ -4,7 +4,7 @@
 //! notice band. Each part has a connection of its own, so a stall in one never holds up another.
 //!
 //! None of this can run on a Mac: it is compiled for Linux, and its tests (`tests/cage.rs`) start a headless cage as the Player's own
-//! tests do (`player/presentc/testwl.h`).
+//! tests do.
 
 mod capture;
 mod input;

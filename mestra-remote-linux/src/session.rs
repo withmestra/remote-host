@@ -5,14 +5,16 @@
 
 use crate::encode::{self, Frame, Quality, Settings, Vp9Encoder};
 use crate::host::Host;
-use crate::input::{self, Keys};
+use crate::input::Keys;
 use crate::kx::{self, Cipher, KX_VERSION_LATEST};
-use crate::net::Conn;
+use crate::net::{Busy, Conn};
 use crate::wire::message::{self, message as msg_union, misc, option_message::BoolOption, permission_info, video_frame, Message};
 use crate::wire::{self, rendezvous};
 use mestra_host::login::{refusal_text, why};
 use mestra_ticket::SessionKind;
 use protobuf::EnumOrUnknown;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,26 @@ const TICK: Duration = Duration::from_millis(2);
 pub const MAX_FPS: u32 = 30;
 /// How long the host lets pass without sending the viewer anything.
 const PROBE_EVERY: Duration = Duration::from_secs(1);
+/// What one read or write of the link may take, however slowly it goes on.
+const IO_WITHIN: Duration = Duration::from_secs(12);
+/// Time for the reason a session ended to reach a viewer that is keeping up.
+const GRACE: Duration = Duration::from_millis(250);
+
+/// Ends a link that has stopped or crawls, which the session's own loop cannot do while it is in a read or write: [`GRACE`] after `ended`
+/// says so, or [`IO_WITHIN`] into one read or write. Returns once the other end of `done` is dropped.
+fn cut(sock: &std::net::TcpStream, busy: &Busy, done: &Receiver<()>, ended: impl Fn() -> bool) {
+    let mut since = None;
+    while done.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+        if since.is_none() && ended() {
+            since = Some(Instant::now());
+        }
+        let stuck = busy.lock().unwrap().is_some_and(|t| t.elapsed() >= IO_WITHIN);
+        if stuck || since.is_some_and(|t| t.elapsed() >= GRACE) {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+    }
+}
 
 pub fn version() -> &'static str {
     "1.5.5"
@@ -101,10 +123,29 @@ pub fn serve(host: &Arc<Host>, relay_url: &str, uuid: &str) {
     if send_plain(&mut link.conn, &req).is_err() {
         return;
     }
-    if let Err(why) = serve_inner(host, &mut link) {
-        eprintln!("mestra remote: session ended: {why}");
-    }
-    link.conn.close();
+    let (sock, busy) = match link.conn.watched() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("mestra remote: relay connection for a session: {e}");
+            return;
+        }
+    };
+    let id = AtomicI32::new(0);
+    std::thread::scope(|s| {
+        let (going, done) = std::sync::mpsc::channel();
+        let id = &id;
+        s.spawn(move || {
+            cut(&sock, &busy, &done, || {
+                let conn = id.load(Ordering::SeqCst);
+                conn != 0 && (host.closed(conn).is_some() || host.stopping.load(Ordering::SeqCst))
+            });
+        });
+        let _going = going; // dropped on every way out, a panic too, or the scope would wait for ever
+        if let Err(why) = serve_inner(host, &mut link, id) {
+            eprintln!("mestra remote: session ended: {why}");
+        }
+        link.conn.close();
+    });
 }
 
 /// The key exchange: our signed identity out, the viewer's sealed session key in. After it the link is encrypted both ways.
@@ -136,7 +177,7 @@ fn exchange(screen_id: &str, identity: &ed25519_dalek::SigningKey, link: &mut Li
     Ok(())
 }
 
-fn serve_inner(host: &Arc<Host>, link: &mut Link) -> Result<(), String> {
+fn serve_inner(host: &Arc<Host>, link: &mut Link, id: &AtomicI32) -> Result<(), String> {
     exchange(&host.cfg.screen_id_text, &host.identity, link, SETUP_WITHIN)?;
     // Hash: only for the stock client's password. A ticket ignores it.
     let mut h = Message::new();
@@ -181,6 +222,7 @@ fn serve_inner(host: &Arc<Host>, link: &mut Link) -> Result<(), String> {
     let conn_id = host.new_conn_id();
     // Registered first, so an END or HOLD that arrives while the notice comes up is not missed.
     host.register(session, conn_id);
+    id.store(conn_id, Ordering::SeqCst);
     // Pictures are taken from here (the notice needs them to be seen), and not before.
     let want = host.screen.hub.want();
     let from_seq = host.screen.hub.seq();
@@ -203,7 +245,7 @@ fn serve_inner(host: &Arc<Host>, link: &mut Link) -> Result<(), String> {
     }
     let keyboard = adm.admitted.policy.keyboard;
     // One connection at a time may send input: they share one virtual keyboard, and a key one holds is not another's to release. (Mestra
-    // lets one session be live on a screen; this is the few seconds after one ended, before the Player has told the host.)
+    // lets one session be live on a screen; `login` has refused a second before its ticket was spent, so this is two that came at once.)
     if keyboard && !host.claim_control(conn_id) {
         link.refuse(&refusal_text(why::BUSY));
         return Err("login refused: another session has the keyboard".into());
@@ -341,7 +383,7 @@ fn run(host: &Arc<Host>, link: &mut Link, lr: &message::LoginRequest, conn: i32,
                     Some(msg_union::Union::MouseEvent(e)) => {
                         host.touch(session);
                         if keyboard && !view_only {
-                            for ev in input::from_mouse(&e) {
+                            for ev in keys.mouse(&e) {
                                 host.screen.input.play(ev, w, h);
                             }
                         }
@@ -444,11 +486,14 @@ fn run(host: &Arc<Host>, link: &mut Link, lr: &message::LoginRequest, conn: i32,
             last_sent_any = Instant::now();
         }
     };
-    // Whatever the viewer still held down goes up, and the virtual devices go, so nothing stays pressed on the screen.
+    // Whatever the viewer still held down goes up, and the virtual devices go, so nothing stays pressed on the screen. A session that only
+    // watches has none, and the devices are the controlling one's.
     for ev in keys.release_all() {
         host.screen.input.play(ev, w, h);
     }
-    host.screen.input.reset();
+    if keyboard {
+        host.screen.input.reset();
+    }
     result
 }
 
@@ -500,6 +545,31 @@ mod tests {
             exchange("screen", &key, &mut l, Duration::from_millis(600))
         });
         assert_eq!(r.unwrap_err(), "no public key in time");
+        t.join().unwrap();
+    }
+
+    /// A viewer that reads nothing holds a write; the session's end must not wait for it.
+    #[test]
+    fn an_ended_session_gives_up_a_write_that_is_stuck() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            let ws = tungstenite::accept(l.accept().unwrap().0).unwrap();
+            let _ = wait.recv(); // open, and never read
+            drop(ws);
+        });
+        within(IO_WITHIN.as_secs() - 2, move || {
+            let mut l = link(port);
+            let (sock, busy) = l.conn.watched().unwrap();
+            let (going, done) = std::sync::mpsc::channel();
+            let stuck = busy.clone();
+            let w = std::thread::spawn(move || cut(&sock, &busy, &done, || stuck.lock().unwrap().is_some_and(|t| t.elapsed() > Duration::from_millis(200))));
+            while l.conn.send(vec![7; 1 << 20]).is_ok() {}
+            drop(going);
+            w.join().unwrap();
+        });
+        drop(go);
         t.join().unwrap();
     }
 

@@ -76,6 +76,23 @@ fn the_host_on_cage() {
     host.input.play(Event::Key { code: 30, down: false }, w, h);
     player.wait("the key", |s| s.keys.contains(&(30, true)) && s.keys.contains(&(30, false)));
 
+    // A session that ends with a button down frees it: the compositor does not when the virtual pointer goes.
+    {
+        let mut held = mestra_remote_linux::input::Keys::default();
+        let press = mestra_remote_linux::wire::message::MouseEvent { mask: (2 << 3) | 1, x: 200, y: 100, ..Default::default() };
+        for e in held.mouse(&press) {
+            host.input.play(e, w, h);
+        }
+        player.wait("the button", |s| s.buttons.contains(&(0x111, true)));
+        for e in held.release_all() {
+            host.input.play(e, w, h);
+        }
+        host.input.reset();
+        player.wait("the button to come up", |s| s.buttons.contains(&(0x111, false)));
+        host.input.play(Event::Move { x: 200, y: 100 }, w, h);
+        player.wait("the keyboard again", |s| s.keyboard_focus);
+    }
+
     // 3. A second top-level window takes the keyboard, and is maximised whatever size it wants.
     {
         let second = Window::open(0xffb01e1e);

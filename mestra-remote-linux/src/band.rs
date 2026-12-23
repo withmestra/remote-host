@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The notice band: a strip across the top of the screen that says someone is connected, drawn into a plain pixel buffer so the host
 //! knows exactly what should be on the screen, and the check that it is. The words are `mestra_host::notice`'s, the same as on Windows;
-//! the letters are an 8x8 bitmap font, which has Basic Latin only (anything else shows as `?`): a proper font is for the image step.
+//! the letters are an 8x8 bitmap font, which has Basic Latin and Latin-1 (anything else shows as `?`).
 
 use crate::frame::Frame;
-use font8x8::{UnicodeFonts, BASIC_FONTS};
+use font8x8::{UnicodeFonts, BASIC_FONTS, LATIN_FONTS};
 use mestra_host::notice::{self, Notice, NoticeMode};
 use std::time::Instant;
 
@@ -51,13 +51,24 @@ fn fill(px: &mut [u8], w: u32, r: Rect, c: [u8; 4]) {
     }
 }
 
+fn glyph(ch: char) -> Option<[u8; 8]> {
+    let ch = if ch == '\u{2026}' { '.' } else { ch }; // the end of a text that was cut
+    BASIC_FONTS.get(ch).or_else(|| LATIN_FONTS.get(ch))
+}
+
+/// The band's second line as it stands `now`: it changes about once a minute.
+pub fn detail(n: &Notice, now: Instant) -> String {
+    let secs = now.saturating_duration_since(n.started).as_secs();
+    notice::detail_within(secs, u64::from(n.lasts).saturating_sub(secs), &n.who.note)
+}
+
 /// Draws `text` with its top-left at (x, y), each font pixel `scale` pixels; stops at `limit`. Returns where it ended.
 fn text(px: &mut [u8], w: u32, h: u32, mut x: u32, y: u32, scale: u32, limit: u32, s: &str, c: [u8; 4]) -> u32 {
     for ch in s.chars() {
         if x + 8 * scale > limit {
             break;
         }
-        let glyph = BASIC_FONTS.get(ch).or_else(|| BASIC_FONTS.get('?')).unwrap_or([0; 8]);
+        let glyph = glyph(ch).or_else(|| glyph('?')).unwrap_or([0; 8]);
         for (row, bits) in glyph.iter().enumerate() {
             for col in 0..8u32 {
                 if bits >> col & 1 == 1 {
@@ -81,11 +92,8 @@ pub fn render(screen_w: u32, screen_h: u32, n: &Notice, now: Instant) -> Band {
     // Two lines of text share the height: the scale is what fits, at least 1.
     let scale = (h / 20).max(1);
     let pad = scale * 4;
-    let secs = now.saturating_duration_since(n.started).as_secs();
-    let ends = format!("{} min", n.lasts.saturating_sub(secs as u32) / 60 + 1);
-    let note = &n.who.note;
     let head = notice::headline(n.controlling, &n.who);
-    let line2 = notice::detail(secs, &ends, note);
+    let line2 = detail(n, now);
     let button = (n.mode != NoticeMode::NoticeOnly).then(|| {
         let bw = (notice::END_NOW.len() as u32 + 2) * 8 * scale;
         Rect { x: w.saturating_sub(bw + pad), y: pad, w: bw, h: h.saturating_sub(2 * pad) }
@@ -226,6 +234,16 @@ mod tests {
         assert_eq!(b.height, 36);
         let f = screen(100, 100, 0);
         assert_eq!(compare(&f, &b, 0, 0), (0, 1), "a screen too small for it never shows it");
+    }
+
+    #[test]
+    fn every_letter_of_the_notices_own_words_can_be_drawn() {
+        let n = notice(NoticeMode::Always);
+        let words = format!("{}{}{}{}", notice::headline(true, &n.who), detail(&n, n.started), notice::ENDED.concat(), notice::END_NOW);
+        assert!(words.contains('\u{b7}'));
+        for c in words.chars().chain("Zo\u{eb}\u{2026}".chars()) {
+            assert!(glyph(c).is_some(), "{c:?}");
+        }
     }
 
     #[test]

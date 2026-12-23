@@ -15,7 +15,7 @@ source (v0.2.0, the version Debian trixie ships), read in `view.c`, `xdg_shell.c
 
 What was not found by reading: that is all of it. Nothing says a second window is *not* given the keyboard; `tests/cage.rs` step 3 checks
 the claim on a real cage (a second window, the Player loses the keyboard, the second window gets a key meant for the Player), so a cage that
-behaves differently is found by the first run in the lab and not by a customer.
+behaves differently is found by that test.
 
 ## What is built
 
@@ -42,7 +42,7 @@ two seconds later. This is stronger than on Windows, where the notice is read fr
 * **No "End now" button.** cage routes pointer and touch only to windows, and the patch keeps it that way (an overlay with an input region
   would need `desktop_view_at` to hand out a surface with no view). The band is the notice-only one, and a click or touch on it goes to the
   Player under it. A screen with a pointer or touch that should be able to end a session needs the patch extended: that is a decision for
-  the image step.
-* The letters are an 8x8 bitmap font, Basic Latin only; other letters show as `?`. A real font (the image has DejaVu for the browser) is
-  step 2.
+  another change.
+* The letters are an 8x8 bitmap font, Basic Latin and Latin-1; other letters show as `?`.
+* The band says how long the session has left at the most, not a time of day: the screen's clock and time zone may be wrong.
 * Only the first output is captured and covered. cage lays outputs in a row; a second output needs a band of its own.

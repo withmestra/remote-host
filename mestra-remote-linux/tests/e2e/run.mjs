@@ -344,13 +344,14 @@ try {
   {
     const a = await connect(makeTicket());
     feed(a.stream);
-    await assert.rejects(connect(makeTicket()), refusedAs('busy'));
+    const second = makeTicket();
+    await assert.rejects(connect(second), refusedAs('busy'));
     a.stream.close();
     let b = null;
-    for (let i = 0; i < 100 && !b; i++) { try { b = await connect(makeTicket()); } catch { await new Promise((r) => setTimeout(r, 50)); } }
-    assert.ok(b, 'the second login works once the first has gone');
+    for (let i = 0; i < 100 && !b; i++) { try { b = await connect(second); } catch { await new Promise((r) => setTimeout(r, 50)); } }
+    assert.ok(b, 'the refused ticket was not spent: it works once the first has gone');
     b.stream.close();
-    ok('one Control session at a time');
+    ok('one Control session at a time, and the refused ticket still works after');
   }
   console.log(`\n${results.length} checks passed`);
 } catch (e) {

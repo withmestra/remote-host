@@ -4,7 +4,8 @@
 
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
@@ -72,7 +73,11 @@ pub fn allowed(url: &str) -> Result<(), NetError> {
 
 pub struct Conn {
     ws: WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    /// When the read or write going on now began.
+    busy: Busy,
 }
+
+pub type Busy = Arc<Mutex<Option<Instant>>>;
 
 impl Conn {
     /// `max_frame` is the largest message the other side may send: what this program expects to read, never what it sends.
@@ -96,7 +101,24 @@ impl Conn {
             tungstenite::HandshakeError::Failure(e) => NetError::from(e),
             tungstenite::HandshakeError::Interrupted(_) => NetError::Closed,
         })?;
-        Ok(Self { ws })
+        Ok(Self { ws, busy: Busy::default() })
+    }
+
+    /// The socket, and since when a read or write has been going on: for a watcher that shuts the socket down, which ends either at once.
+    pub fn watched(&self) -> io::Result<(TcpStream, Busy)> {
+        let s = match self.ws.get_ref() {
+            tungstenite::stream::MaybeTlsStream::Plain(s) => s,
+            tungstenite::stream::MaybeTlsStream::Rustls(s) => &s.sock,
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        Ok((s.try_clone()?, self.busy.clone()))
+    }
+
+    fn timed<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        *self.busy.lock().unwrap() = Some(Instant::now());
+        let r = f(self);
+        *self.busy.lock().unwrap() = None;
+        r
     }
 
     /// How long a read waits before it says there is nothing yet.
@@ -112,14 +134,14 @@ impl Conn {
     }
 
     pub fn send(&mut self, bytes: Vec<u8>) -> Result<(), NetError> {
-        self.ws.send(Message::Binary(bytes.into()))?;
+        self.timed(|c| c.ws.send(Message::Binary(bytes.into())))?;
         Ok(())
     }
 
     /// The next binary frame; `Ok(None)` when the read timed out first, **or when something else came** (a ping, a text frame): one call
     /// reads at most one frame, so a caller's own deadline is looked at between frames however they come. Pings are answered by the library.
     pub fn recv(&mut self) -> Result<Option<Vec<u8>>, NetError> {
-        match self.ws.read() {
+        match self.timed(|c| c.ws.read()) {
             Ok(Message::Binary(b)) => Ok(Some(b.to_vec())),
             Ok(Message::Close(_)) => Err(NetError::Closed),
             Ok(_) => Ok(None),
@@ -129,8 +151,10 @@ impl Conn {
     }
 
     pub fn close(&mut self) {
-        let _ = self.ws.close(None);
-        let _ = self.ws.flush();
+        self.timed(|c| {
+            let _ = c.ws.close(None);
+            let _ = c.ws.flush();
+        });
     }
 }
 

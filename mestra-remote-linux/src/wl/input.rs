@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Pointer and keyboard through wlroots' `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1`, which cage hands to its seat. uinput is
-//! not used: it needs root, and the kiosk's udev rule ignores every mouse that is not a touchscreen. The devices are made when the first
-//! event comes and destroyed when the session ends, which frees every key and button still down and takes the cursor off the screen.
+//! not used: it needs root. The devices are made when the first event comes and destroyed when the session ends, which takes the cursor off
+//! the screen. wlroots frees the keys of a keyboard that goes and not the buttons of a pointer, so the session releases both first.
 
 use super::shm::Shm;
 use crate::input::{Event, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTSHIFT};

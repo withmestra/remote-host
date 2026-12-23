@@ -161,15 +161,31 @@ fn is_f_key(code: u32) -> bool {
     matches!(code, 59..=68 | 87 | 88)
 }
 
-/// Turns key messages into key events, and remembers what is held.
+/// Turns pointer and key messages into events, and remembers what is held.
 #[derive(Default)]
 pub struct Keys {
     held: Vec<u32>,
     /// Shift this struct pressed for a character, to release with the key.
     shifted: Vec<(u32, u32)>,
+    /// Pointer buttons that are down.
+    buttons: Vec<u32>,
 }
 
 impl Keys {
+    /// What one pointer message does.
+    pub fn mouse(&mut self, m: &MouseEvent) -> Vec<Event> {
+        let out = from_mouse(m);
+        for e in &out {
+            if let Event::Button { code, down } = *e {
+                self.buttons.retain(|c| *c != code);
+                if down {
+                    self.buttons.push(code);
+                }
+            }
+        }
+        out
+    }
+
     fn ctrl_alt(&self) -> bool {
         let any = |a: u32, b: u32| self.held.contains(&a) || self.held.contains(&b);
         any(KEY_LEFTCTRL, KEY_RIGHTCTRL) && any(KEY_LEFTALT, KEY_RIGHTALT)
@@ -177,7 +193,8 @@ impl Keys {
 
     fn press(&mut self, code: u32, down: bool, out: &mut Vec<Event>) {
         // Ctrl+Alt+F1..F12 would switch the console away from the Player (cage acts on it when a technician menu is set).
-        if is_f_key(code) && self.ctrl_alt() {
+        // Only the press: a key that went down before Ctrl and Alt did still has to come up.
+        if down && is_f_key(code) && self.ctrl_alt() {
             return;
         }
         if down {
@@ -243,14 +260,15 @@ impl Keys {
         }
     }
 
-    /// Releases for everything held, keys first and modifiers last: at the end of a session, so no key stays down on the screen.
+    /// Releases for everything held, buttons and keys first and modifiers last: at the end of a session, so nothing stays down on the screen.
     pub fn release_all(&mut self) -> Vec<Event> {
         let is_mod = |c: u32| [KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTALT, KEY_RIGHTALT, 125, 126].contains(&c);
         let mut held: Vec<u32> = std::mem::take(&mut self.held);
         self.shifted.clear();
         held.reverse();
         held.sort_by_key(|c| is_mod(*c));
-        held.into_iter().map(|code| Event::Key { code, down: false }).collect()
+        let buttons = std::mem::take(&mut self.buttons).into_iter().map(|code| Event::Button { code, down: false });
+        buttons.chain(held.into_iter().map(|code| Event::Key { code, down: false })).collect()
     }
 
     pub fn held(&self) -> &[u32] {
@@ -335,6 +353,27 @@ mod tests {
         let freed = k.release_all();
         assert_eq!(freed, vec![Event::Key { code: 46, down: false }, Event::Key { code: KEY_LEFTCTRL, down: false }]);
         assert!(k.held().is_empty());
+    }
+
+    #[test]
+    fn a_button_still_down_is_freed_with_the_keys() {
+        let mut k = Keys::default();
+        k.mouse(&mouse((1 << 3) | 1, 5, 6));
+        k.mouse(&mouse((2 << 3) | 1, 5, 6));
+        k.mouse(&mouse((2 << 3) | 2, 5, 6));
+        k.event(&named_key(ControlKey::Shift, true, false));
+        assert_eq!(k.release_all(), vec![Event::Button { code: BTN_LEFT, down: false }, Event::Key { code: KEY_LEFTSHIFT, down: false }]);
+        assert!(k.release_all().is_empty());
+    }
+
+    #[test]
+    fn an_f_key_pressed_before_ctrl_and_alt_still_comes_up() {
+        let mut k = Keys::default();
+        for (key, down) in [(ControlKey::F5, true), (ControlKey::Control, true), (ControlKey::Alt, true)] {
+            k.event(&named_key(key, down, false));
+        }
+        assert_eq!(k.event(&named_key(ControlKey::F5, false, false)), vec![Event::Key { code: 63, down: false }]);
+        assert!(!k.held().contains(&63));
     }
 
     #[test]
