@@ -1,0 +1,16 @@
+mestra-remote-linux: Mestra Remote for the Linux Player.
+Copyright (C) 2026 Mestra Labs Pty Ltd. AGPL-3.0-only (see LICENSE at the top of this repository).
+
+It generates its message types from the .proto files of the RustDesk tree beside it (rustdesk/libs/hbb_common/protos/rendezvous.proto and
+rustdesk/libs/base/protos/message.proto, AGPL-3.0, taken as such), and speaks the same wire as the RustDesk client and the Mestra viewer. It
+contains no RustDesk program code.
+
+Third-party code (all permissive; the list is `cargo metadata --filter-platform x86_64-unknown-linux-gnu`): font8x8 (MIT) draws the
+notice band's letters; wayland-client and the wayland-protocols crates (MIT) speak to cage; tungstenite and rustls (MIT or Apache-2.0)
+carry the WebSocket; the crypto_box, crypto_secretbox, blake2 and ed25519-dalek crates (MIT or Apache-2.0) are the key exchange.
+ring (Apache-2.0 AND ISC, with BoringSSL and other parts under their own terms) and rustls-webpki (ISC) carry TLS and check the relay's
+certificate: their notices are kept in THIRD-PARTY-LICENCES.txt, which `tools/gen-third-party-licences.py` makes for this binary
+(`THIRD_PARTY_PROFILE=linux`) and which goes in the image beside it.
+GStreamer and libvpx are not in this program: with `--features gst` it links the GStreamer libraries the image already has (LGPL, dynamic).
+
+cage/overlay-layer-v0.2.0.patch adds protocol/wlr-layer-shell-unstable-v1.xml from wlr-protocols (Copyright (C) 2017 Drew DeVault; the permission notice is kept in the file) and is a patch to cage 0.2.0 (MIT, Copyright (C) 2018-2020 Jente Hidskes and contributors), under cage's licence.
