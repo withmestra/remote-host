@@ -941,7 +941,16 @@ pub const ENDED: [&str; 2] = ["The remote session has ended", "Nobody is connect
 
 /// The banner's second line. `ends` is the time of day it ends by.
 pub fn detail(secs: u64, ends: &str, note: &str) -> String {
-    let line = format!("Connected {} \u{b7} ends by {ends}", ran(secs));
+    joined(format!("Connected {} \u{b7} ends by {ends}", ran(secs)), note)
+}
+
+/// The same line for a screen whose clock and time zone are not known to be right: how long is left at the most, in whole minutes, rounded up.
+pub fn detail_within(secs: u64, left: u64, note: &str) -> String {
+    let left = ran(left.div_ceil(60).max(1) * 60);
+    joined(format!("Connected {} \u{b7} ends within {left}", ran(secs)), note)
+}
+
+fn joined(line: String, note: &str) -> String {
     if note.is_empty() {
         line
     } else {
@@ -1960,6 +1969,9 @@ mod tests {
         assert_eq!(tag(true, &w("", ""), true), "Someone is connected remotely");
         let times = [(0, "less than a minute"), (59, "less than a minute"), (60, "1 minute"), (119, "1 minute"), (252, "4 minutes"), (3600, "1 hour"), (3661, "1 hour 1 minute"), (7500, "2 hours 5 minutes")];
         assert!(times.iter().all(|(secs, text)| ran(*secs) == *text));
+        assert_eq!(detail_within(8, 3592, ""), "Connected less than a minute \u{b7} ends within 1 hour");
+        assert_eq!(detail_within(252, 61, "Call us."), "Connected 4 minutes \u{b7} ends within 2 minutes \u{b7} Call us.");
+        assert_eq!(detail_within(252, 0, ""), "Connected 4 minutes \u{b7} ends within 1 minute");
         assert_eq!(detail(8, "4:10 pm", ""), "Connected less than a minute \u{b7} ends by 4:10 pm");
         assert_eq!(detail(8, "4:10 pm", "Call us."), "Connected less than a minute \u{b7} ends by 4:10 pm \u{b7} Call us.");
     }

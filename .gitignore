@@ -3,3 +3,4 @@ rustdesk/mestra-build-commit
 
 # Made by deploy/player-script.sh at release time, for the Player.
 /player-copy/
+mestra-remote-linux/target/

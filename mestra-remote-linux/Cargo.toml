@@ -1,0 +1,66 @@
+[package]
+name = "mestra-remote-linux"
+version = "0.1.0"
+edition = "2021"
+# Debian trixie's rustc, which the Linux player image builds this with.
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+description = "Mestra Remote host for the Linux Player: Wayland screencopy and virtual input under cage, VP9, the same ticket login and notice as the Windows host"
+publish = false
+
+[[bin]]
+name = "mestra-remote"
+path = "src/main.rs"
+
+[features]
+default = []
+# VP9 through GStreamer (the plugins the image already carries). Needs the GStreamer development files to build.
+gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
+# Lab and test builds only: the relay may be a plain ws:// address on this machine, and the Mestra key comes from the command line.
+# A release is built without it and has neither.
+lab = []
+
+[[test]]
+name = "notice_fake"
+required-features = ["lab"]
+
+[dependencies]
+mestra-ticket = { path = "../mestra-ticket" }
+mestra-host = { path = "../mestra-host" }
+mestra-h264 = { path = "../mestra-h264" }
+protobuf = "3.7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+crypto_box = { version = "0.9", default-features = false, features = ["salsa20", "alloc"] }
+crypto_secretbox = { version = "0.1", default-features = false, features = ["alloc"] }
+blake2 = "0.10"
+getrandom = "0.2"
+base64 = "0.22"
+libc = "0.2"
+gstreamer = { version = "0.24", optional = true }
+gstreamer-app = { version = "0.24", optional = true }
+gstreamer-video = { version = "0.24", optional = true }
+font8x8 = "0.3.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+rustix = { version = "0.38", features = ["fs", "mm", "event"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "0.38", features = ["fs", "mm", "event"] }
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4"
+
+[build-dependencies]
+protobuf-codegen = "3.7"
+
+# Own workspace, like the other crates in this repository.
+[workspace]
+# 3 is 2, and `cargo update` keeps to crates the rust-version above can build.
+resolver = "3"

@@ -11,7 +11,7 @@ nothing more, and a viewer that does not know the reason still sees `refused` in
 | `screen` | The ticket, or the id dialled, is for another screen. |
 | `invalid` | Not a ticket this host accepts (shape, signature, kind, a stock password, an unsecured stream). Never said more precisely: a stranger learns nothing. |
 | `hold` | The screen is on hold (Mestra's kill switch), has no record yet, or is waiting out a lost record. |
-| `busy` | Too many tickets are waiting to be used on this screen. |
+| `busy` | Too many tickets are waiting to be used on this screen. On Linux, also: another session is controlling it. |
 | `nouser` | Nobody is signed in at the PC (the console session shows the sign-in screen), so there is no desktop to show and no Player. |
 | `noplayer` | Someone is signed in but the Mestra Player has not answered for a few seconds, so a session could not be ended or watched. |
 | `nonotice` | The on-screen notice the session needs could not be shown. |
